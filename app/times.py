@@ -88,7 +88,24 @@ REPEAT_LABELS = {
     "weekdays": "по будням",
     "weekly": "каждую неделю",
     "monthly": "каждый месяц",
+    "yearly": "каждый год",
 }
+# "каждые 2 недели": the unit after a number.
+_UNITS = {"daily": ("день", "дня", "дней"), "weekly": ("неделю", "недели", "недель"),
+          "monthly": ("месяц", "месяца", "месяцев"), "yearly": ("год", "года", "лет")}
+
+
+def repeat_label(repeat: str, every: int = 1) -> str:
+    """"каждую неделю", "каждые 2 недели", "каждые 5 лет"."""
+    if every <= 1 or repeat not in _UNITS:
+        return REPEAT_LABELS.get(repeat, "")
+    one, few, many = _UNITS[repeat]
+    form = few if every % 10 in (2, 3, 4) and every % 100 not in (12, 13, 14) else many
+    if every % 10 == 1 and every % 100 != 11:
+        form = one
+    if form != one:
+        return f"каждые {every} {form}"
+    return f"{'каждую' if repeat == 'weekly' else 'каждый'} {every} {form}"
 
 
 def _step(moment: datetime.datetime, repeat: str, anchor_day: int) -> datetime.datetime:
@@ -101,13 +118,22 @@ def _step(moment: datetime.datetime, repeat: str, anchor_day: int) -> datetime.d
         return moment
     if repeat == "weekly":
         return moment + datetime.timedelta(days=7)
-    # monthly: the same day of the month, or the month's last day if it's shorter
-    year, month = (moment.year + 1, 1) if moment.month == 12 else (moment.year, moment.month + 1)
+    if repeat == "yearly":
+        # 29 February: the 28th in other years
+        months = 12
+    else:
+        months = 1
+    # monthly/yearly: the same day of the month, or the month's last day if it's shorter
+    total = moment.year * 12 + moment.month - 1 + months
+    year, month = divmod(total, 12)
+    month += 1
     last = (datetime.date(year + (month == 12), month % 12 + 1, 1) - datetime.timedelta(days=1)).day
     return moment.replace(year=year, month=month, day=min(anchor_day, last))
 
 
-def next_occurrence(due_at: int, repeat: str, tz: ZoneInfo, after: int, day: int | None = None) -> int:
+def next_occurrence(
+    due_at: int, repeat: str, tz: ZoneInfo, after: int, day: int | None = None, every: int = 1,
+) -> int:
     """The repeat's first time later than `after`, at the same wall-clock time
     as due_at (10:00 stays 10:00 across daylight saving). day: for monthly,
     the day of the month it's meant for, when due_at was moved to a short
@@ -117,7 +143,8 @@ def next_occurrence(due_at: int, repeat: str, tz: ZoneInfo, after: int, day: int
     # Wall time without the zone: stepping by days must not drift an hour at DST.
     moment = start.replace(tzinfo=None)
     for _ in range(5000):  # ~13 years of days: plenty, and never an endless loop
-        moment = _step(moment, repeat, anchor)
+        for _ in range(max(1, every)):
+            moment = _step(moment, repeat, anchor)
         ts = to_ts(moment.replace(tzinfo=tz))
         if ts > after:
             return ts

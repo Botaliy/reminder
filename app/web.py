@@ -29,8 +29,10 @@ from aiohttp import web
 
 from app import views
 from app.calendar import feed
+from app.prefs import CHANNELS, prefs_of
 from app.actions import (
-    LimitReached, PendingPlans, apply_steps, assignee_id, close_task, created, list_id, plan_for, read_message, tell,
+    LimitReached, PendingPlans, apply_steps, assignee_id, close_task, created, list_id, plan_for, read_message, retimed,
+    tell,
 )
 from app.config import Settings
 from app.db import CANCELLED, DONE, MAX_CHECKLIST, MAX_ITEM, MAX_NOTES, OPEN, REPEATS, Store, Task
@@ -88,7 +90,8 @@ def task_json(task: Task, list_names: dict[int, str] | None = None) -> dict:
     return {
         "list_id": task.list_id, "list_name": (list_names or {}).get(task.list_id) if task.list_id else None,
         "someday": bool(task.someday), "planned_on": task.planned_on, "important": bool(task.important),
-        "notes": task.notes, "checklist": task.items(),
+        "notes": task.notes, "checklist": task.items(), "is_copy": task.copy_of is not None,
+        "repeat_every": task.repeat_every,
         "id": task.id, "text": task.text, "due_at": task.due_at, "status": task.status,
         "nags": task.nags, "created_at": task.created_at, "done_at": task.done_at,
         "repeat": task.repeat, "owner_id": task.owner_id, "assignee_id": task.assignee_id,
@@ -246,6 +249,9 @@ def build_app(
                 items.append({"text": text, "done": item.get("done", False)})
         return items
 
+    def valid_every(value: object) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 99
+
     def valid_repeat(value: object) -> bool:
         return value is None or value in REPEATS
 
@@ -312,6 +318,10 @@ def build_app(
         if not valid_repeat(repeat) or not valid_person(for_whom):
             return error(400, "Непонятно, кому или как повторять")
         in_list, someday, important = data.get("list_id"), data.get("someday") is True, data.get("important") is True
+        others: list[str] = []
+        every = data.get("repeat_every", 1)
+        if not valid_every(every):
+            return error(400, "Непонятно, как часто повторять")
         if in_list is not None and not store.list_of(user_id, in_list):
             return error(400, "Нет такого списка")
         if "due_at" in data:
@@ -338,15 +348,34 @@ def build_app(
                 return web.json_response({"command": {"answer": plan.answer, "token": token}})
             if not result.is_task:
                 return error(422, "Не понял, что напомнить")
-            text, due_at, repeat = result.text, result.due_at, result.repeat
+            text, due_at, repeat, every = result.text, result.due_at, result.repeat, result.every
             for_whom = assignee_id(settings, user_id, result.assignee)
             in_list, someday = list_id(store, user_id, result.list_name, settings.allowed), result.someday
             important = important or result.important
+            others = result.others
         task = store.add(
             user_id, for_whom, text, due_at, now(), repeat if due_at is not None else None, in_list, someday, important,
+            every,
         )
         await created(tg, settings, task, now(), store)
-        return web.json_response({"task": tj(task)}, status=201)
+        # "купить молоко, в 6 позвонить маме": the others too, each read on its own.
+        more = []
+        for phrase in others:
+            try:
+                extra = await read_message(store, parser, settings, user_id, phrase, now())
+            except (LimitReached, ParseError):
+                extra_task = store.add(user_id, user_id, phrase, None, now())
+            else:
+                if not extra.is_task:
+                    continue
+                extra_task = store.add(
+                    user_id, assignee_id(settings, user_id, extra.assignee), extra.text, extra.due_at, now(), extra.repeat,
+                    list_id(store, user_id, extra.list_name, settings.allowed), extra.someday, extra.important,
+                    extra.every,
+                )
+            await created(tg, settings, extra_task, now(), store)
+            more.append(tj(extra_task))
+        return web.json_response({"task": tj(task), "more": more}, status=201)
 
     async def edit_task(request: web.Request) -> web.Response:
         """Everything is checked first: a bad field changes nothing."""
@@ -362,6 +391,9 @@ def build_app(
         repeat = data.get("repeat", task.repeat)
         if not valid_repeat(repeat):
             return error(400, "Непонятно, как повторять")
+        every = data.get("repeat_every", task.repeat_every)
+        if not valid_every(every):
+            return error(400, "Непонятно, как часто повторять")
         assignee = data.get("assignee_id", task.assignee_id)
         if not valid_person(assignee):
             return error(400, "Нет такого человека")
@@ -394,10 +426,11 @@ def build_app(
             store.set_text(task.id, text)
         if due_at != task.due_at:
             store.set_due(task.id, due_at)
+            await retimed(store, tg, settings, task, request[USER], now())
         # A repeat needs a time to repeat from.
         repeat = repeat if due_at is not None else None
-        if repeat != task.repeat:
-            store.set_repeat(task.id, repeat)
+        if repeat != task.repeat or (repeat and every != task.repeat_every):
+            store.set_repeat(task.id, repeat, every)
         if plain:
             store.set_fields(task.id, **plain)
         if in_list != task.list_id:
@@ -465,7 +498,8 @@ def build_app(
         task = own_task(request)
         current = now()
         # Its time has passed: the reminders pick up in half an hour (not at night).
-        nag_at = after_quiet_hours(current + 1800, settings.tz, settings.quiet_start, settings.quiet_end)
+        p = prefs_of(store, settings, task.assignee_id)
+        nag_at = after_quiet_hours(current + 1800, settings.tz, p.quiet_start, p.quiet_end)
         store.reopen(task.id, current, nag_at)
         return web.json_response({"task": tj(store.get(task.id))})
 
@@ -496,6 +530,28 @@ def build_app(
     def calendar_links(request: web.Request, token: str) -> dict:
         url = f"{base_url(request)}/cal/{token}.ics"
         return {"url": url, "webcal": "webcal://" + url.split("://", 1)[1]}
+
+    # --- personal settings --------------------------------------------------
+
+    async def get_settings(request: web.Request) -> web.Response:
+        return web.json_response(vars(prefs_of(store, settings, request[USER])))
+
+    async def patch_settings(request: web.Request) -> web.Response:
+        data, fields = await body(request), {}
+        for key in ("quiet_start", "quiet_end", "digest_hour", "review_hour"):
+            if key in data:
+                value = data[key]
+                low = -1 if key in ("digest_hour", "review_hour") else 0
+                if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= 23:
+                    return error(400, "Непонятный час")
+                fields[key] = value
+        if "channel" in data:
+            if data["channel"] not in CHANNELS:
+                return error(400, "Непонятно, куда присылать")
+            fields["channel"] = data["channel"]
+        if fields:
+            store.set_user_settings(request[USER], **fields)
+        return web.json_response(vars(prefs_of(store, settings, request[USER])))
 
     async def calendar_info(request: web.Request) -> web.Response:
         return web.json_response(calendar_links(request, store.calendar_token(request[USER])))
@@ -534,6 +590,8 @@ def build_app(
         web.post("/api/tasks/{task_id}/reopen", reopen),
         web.post("/api/tasks/{task_id}/snooze", snooze),
         web.post("/api/commands/{token}", run_plan),
+        web.get("/api/settings", get_settings),
+        web.patch("/api/settings", patch_settings),
         web.get("/api/calendar", calendar_info),
         web.post("/api/calendar/new", calendar_new),
         web.get("/cal/{token}.ics", calendar_feed),

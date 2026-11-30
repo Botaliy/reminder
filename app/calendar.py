@@ -17,6 +17,7 @@ RRULES = {
     "weekdays": "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
     "weekly": "FREQ=WEEKLY",
     "monthly": "FREQ=MONTHLY",
+    "yearly": "FREQ=YEARLY",
 }
 
 
@@ -55,6 +56,8 @@ def event(task: Task, host: str, now: int, web_url: str) -> list[str] | None:
         lines += [f"DTSTART:{utc(task.due_at)}", "DURATION:PT15M"]
         if task.repeat in RRULES:
             rule = RRULES[task.repeat]
+            if task.repeat_every > 1:
+                rule += f";INTERVAL={task.repeat_every}"
             if task.repeat == "monthly" and task.repeat_day:
                 rule += f";BYMONTHDAY={task.repeat_day}"
             lines.append(f"RRULE:{rule}")

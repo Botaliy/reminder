@@ -205,7 +205,7 @@ def test_web_subscribe_snooze_and_assign(store, settings):
         assert (saved["assignee_id"], saved["repeat"]) == (WIFE, "daily")
         assert tg.sent[-1]["chat_id"] == WIFE
         assert (await client.patch(f"/api/tasks/{task.id}", json={"assignee_id": 12345}, headers=tma(ME))).status == 400
-        assert (await client.patch(f"/api/tasks/{task.id}", json={"repeat": "yearly"}, headers=tma(ME))).status == 400
+        assert (await client.patch(f"/api/tasks/{task.id}", json={"repeat": "hourly"}, headers=tma(ME))).status == 400
 
         # She sees it, and so do I (as asked of others).
         assert [t["id"] for t in (await (await client.get("/api/tasks", headers=tma(WIFE))).json())["tasks"]] == [task.id]

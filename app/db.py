@@ -7,6 +7,7 @@ the gap between reading a task and writing it back while a message is being
 sent; the writes that matter check the state they expect (see sent()).
 """
 
+import datetime
 import hashlib
 import json
 import secrets
@@ -16,7 +17,8 @@ from pathlib import Path
 
 OPEN, DONE, CANCELLED = "open", "done", "cancelled"
 # How a task comes back after "done" (app.times.next_occurrence); NULL = once.
-REPEATS = ("daily", "weekdays", "weekly", "monthly")
+REPEATS = ("daily", "weekdays", "weekly", "monthly", "yearly")
+MAX_EVERY = 99
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -38,7 +40,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     planned_on  TEXT,                       -- a local date picked for it ("в мой день"), no time
     important   INTEGER NOT NULL DEFAULT 0, -- the star
     notes       TEXT    NOT NULL DEFAULT '',
-    checklist   TEXT    NOT NULL DEFAULT '[]' -- JSON: [{"text": ..., "done": bool}]
+    checklist   TEXT    NOT NULL DEFAULT '[]', -- JSON: [{"text": ..., "done": bool}]
+    copy_of     INTEGER,                    -- a done time of a repeating task: the task it came from
+    repeat_every INTEGER NOT NULL DEFAULT 1, -- "каждые 2 недели": 2
+    asker_told  INTEGER NOT NULL DEFAULT 0  -- the asker heard it's still not done
 );
 CREATE INDEX IF NOT EXISTS tasks_due ON tasks (status, next_at);
 CREATE INDEX IF NOT EXISTS tasks_assignee ON tasks (assignee_id, status);
@@ -81,6 +86,16 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at INTEGER NOT NULL
 );
 
+-- Each person's own settings (app.prefs); NULL = the server's default.
+CREATE TABLE IF NOT EXISTS user_settings (
+    user_id     INTEGER PRIMARY KEY,
+    quiet_start INTEGER,
+    quiet_end   INTEGER,
+    digest_hour INTEGER,
+    review_hour INTEGER,
+    channel     TEXT
+);
+
 -- The secret address of each person's calendar feed (app.calendar).
 CREATE TABLE IF NOT EXISTS calendar_feeds (
     user_id INTEGER PRIMARY KEY,
@@ -114,6 +129,9 @@ MIGRATIONS = [
     ("tasks", "important", "INTEGER NOT NULL DEFAULT 0"),
     ("tasks", "notes", "TEXT NOT NULL DEFAULT ''"),
     ("tasks", "checklist", "TEXT NOT NULL DEFAULT '[]'"),
+    ("tasks", "copy_of", "INTEGER"),
+    ("tasks", "repeat_every", "INTEGER NOT NULL DEFAULT 1"),
+    ("tasks", "asker_told", "INTEGER NOT NULL DEFAULT 0"),
 ]
 MAX_NOTES = 4000
 MAX_CHECKLIST = 50
@@ -157,6 +175,9 @@ class Task:
     important: int = 0
     notes: str = ""
     checklist: str = "[]"
+    copy_of: int | None = None
+    repeat_every: int = 1
+    asker_told: int = 0
 
     def items(self) -> list[dict]:
         try:
@@ -186,12 +207,14 @@ class Store:
 
     def add(
         self, owner_id: int, assignee_id: int, text: str, due_at: int | None, now: int, repeat: str | None = None,
-        list_id: int | None = None, someday: bool = False, important: bool = False,
+        list_id: int | None = None, someday: bool = False, important: bool = False, every: int = 1,
     ) -> Task:
         cur = self.db.execute(
-            """INSERT INTO tasks (owner_id, assignee_id, text, due_at, next_at, created_at, repeat, list_id, someday, important)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (owner_id, assignee_id, text, due_at, due_at, now, repeat, list_id, int(someday and due_at is None), int(important)),
+            """INSERT INTO tasks (owner_id, assignee_id, text, due_at, next_at, created_at, repeat, list_id, someday, important,
+                                  repeat_every)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (owner_id, assignee_id, text, due_at, due_at, now, repeat, list_id, int(someday and due_at is None), int(important),
+             max(1, min(every, MAX_EVERY)) if repeat else 1),
         )
         return self._task(self.db.execute("SELECT * FROM tasks WHERE id = ?", (cur.lastrowid,)).fetchone())
 
@@ -232,7 +255,7 @@ class Store:
     def set_due(self, task_id: int, due_at: int | None) -> bool:
         """A new time for the task (None: no time); the reminders start over."""
         cur = self.db.execute(
-            """UPDATE tasks SET due_at = ?, next_at = ?, nags = 0, repeat_day = NULL,
+            """UPDATE tasks SET due_at = ?, next_at = ?, nags = 0, repeat_day = NULL, asker_told = 0,
                    someday = CASE WHEN ? IS NULL THEN someday ELSE 0 END
                WHERE id = ? AND status = ?""",
             (due_at, due_at, due_at, task_id, OPEN),
@@ -310,9 +333,10 @@ class Store:
             task.list_id is not None and task.list_id in self.shared_list_ids(user_id)
         )
 
-    def set_repeat(self, task_id: int, repeat: str | None) -> bool:
+    def set_repeat(self, task_id: int, repeat: str | None, every: int = 1) -> bool:
         cur = self.db.execute(
-            "UPDATE tasks SET repeat = ?, repeat_day = NULL WHERE id = ? AND status = ?", (repeat, task_id, OPEN)
+            "UPDATE tasks SET repeat = ?, repeat_every = ?, repeat_day = NULL WHERE id = ? AND status = ?",
+            (repeat, max(1, min(every, MAX_EVERY)) if repeat else 1, task_id, OPEN),
         )
         return cur.rowcount > 0
 
@@ -332,9 +356,9 @@ class Store:
         try:
             cur = self.db.execute(
                 """INSERT INTO tasks (owner_id, assignee_id, text, due_at, nags, status, created_at, done_at, list_id,
-                                      important, notes, checklist)
+                                      important, notes, checklist, copy_of)
                    SELECT owner_id, assignee_id, text, due_at, nags, ?, created_at, ?, list_id,
-                          important, notes, checklist FROM tasks
+                          important, notes, checklist, id FROM tasks
                    WHERE id = ? AND status = ? AND repeat IS NOT NULL""",
                 (DONE, now, task_id, OPEN),
             )
@@ -363,7 +387,7 @@ class Store:
         cur = self.db.execute(
             """UPDATE tasks SET status = ?, done_at = NULL, nags = 0,
                    next_at = CASE WHEN due_at IS NULL THEN NULL WHEN due_at > ? THEN due_at ELSE ? END
-               WHERE id = ? AND status != ?""",
+               WHERE id = ? AND status != ? AND copy_of IS NULL""",
             (OPEN, now, nag_at, task_id, OPEN),
         )
         return cur.rowcount > 0
@@ -587,6 +611,41 @@ class Store:
 
     def digest_sent(self, user_id: int, day: str) -> bool:
         return self.db.execute("SELECT 1 FROM digests WHERE user_id = ? AND day = ?", (user_id, day)).fetchone() is not None
+
+    def overdue_for_askers(self, before: int) -> list[Task]:
+        """Tasks set for someone else, due before `before`, still open, the asker not told yet."""
+        rows = self.db.execute(
+            """SELECT * FROM tasks WHERE status = ? AND owner_id != assignee_id AND due_at < ? AND asker_told = 0
+               ORDER BY due_at""",
+            (OPEN, before),
+        )
+        return [self._task(r) for r in rows]
+
+    def mark_asker_told(self, task_id: int) -> None:
+        self.db.execute("UPDATE tasks SET asker_told = 1 WHERE id = ?", (task_id,))
+
+    def cleanup(self, now: int, today: str) -> None:
+        """Once a day: expired sessions and login codes, old digest marks and AI counters."""
+        self.db.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+        self.db.execute("DELETE FROM logins WHERE expires_at <= ?", (now,))
+        cutoff = (datetime.date.fromisoformat(today) - datetime.timedelta(days=60)).isoformat()
+        year, week, _ = datetime.date.fromisoformat(cutoff).isocalendar()
+        self.db.execute(
+            "DELETE FROM digests WHERE (day NOT LIKE 'review-%' AND day < ?) OR (day LIKE 'review-%' AND day < ?)",
+            (cutoff, f"review-{year}-W{week:02d}"),
+        )
+        self.db.execute("DELETE FROM ai_usage WHERE day < ?", (cutoff,))
+
+    def user_settings(self, user_id: int) -> dict:
+        row = self.db.execute("SELECT * FROM user_settings WHERE user_id = ?", (user_id,)).fetchone()
+        return dict(row) if row else {}
+
+    def set_user_settings(self, user_id: int, **fields: object) -> None:
+        allowed = {"quiet_start", "quiet_end", "digest_hour", "review_hour", "channel"}
+        assert fields and set(fields) <= allowed
+        self.db.execute("INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)", (user_id,))
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        self.db.execute(f"UPDATE user_settings SET {sets} WHERE user_id = ?", (*fields.values(), user_id))
 
     def calendar_token(self, user_id: int, new: bool = False) -> str:
         """The person's calendar feed token; new: a fresh one (the old link dies)."""

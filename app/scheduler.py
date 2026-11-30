@@ -24,9 +24,10 @@ from collections.abc import Callable
 from app import views
 from app.config import Settings
 from app.db import OPEN, Store, Task
+from app.prefs import Prefs, prefs_of
 from app.push import Push
 from app.telegram import Telegram, TelegramError
-from app.times import after_quiet_hours, at_hour
+from app.times import after_quiet_hours, at_hour, in_quiet_hours
 
 log = logging.getLogger("reminders.scheduler")
 
@@ -35,6 +36,8 @@ NAG_MINUTES = (30, 120, 240)  # after the 1st reminder, the 2nd, the 3rd and on
 # After this many, once a day ("ещё актуально?"): every 4 hours forever gets a bot muted.
 NAGS_BEFORE_DAILY = 6
 RETRY_SECONDS = 600
+# A task set for someone else, still open this long after its time: the asker hears.
+ASKER_AFTER_SECONDS = 3 * 3600
 # Started late (a restart at noon): the digest still goes out within these hours.
 DIGEST_WINDOW_HOURS = 3
 
@@ -50,14 +53,18 @@ class Scheduler:
         self.push = push
         self.clock = clock
         self.last_tick = int(clock())
+        self.cleaned_on = ""
 
-    def next_nag(self, sent_at: int, nags_before: int) -> int:
+    def prefs(self, user_id: int) -> Prefs:
+        return prefs_of(self.store, self.settings, user_id)
+
+    def next_nag(self, sent_at: int, nags_before: int, prefs: Prefs | None = None) -> int:
         if nags_before + 1 >= NAGS_BEFORE_DAILY:
             minutes = 24 * 60
         else:
             minutes = NAG_MINUTES[min(nags_before, len(NAG_MINUTES) - 1)]
-        s = self.settings
-        return after_quiet_hours(sent_at + minutes * 60, s.tz, s.quiet_start, s.quiet_end)
+        quiet = (prefs.quiet_start, prefs.quiet_end) if prefs else (self.settings.quiet_start, self.settings.quiet_end)
+        return after_quiet_hours(sent_at + minutes * 60, self.settings.tz, *quiet)
 
     async def run(self) -> None:
         while True:
@@ -81,26 +88,34 @@ class Scheduler:
         try:
             await self.digests(now)
             await self.review_invites(now)
+            await self.tell_askers(now)
         except Exception:
             log.exception("Digests failed")
+        today = datetime.datetime.fromtimestamp(now, self.settings.tz).date().isoformat()
+        if today != self.cleaned_on:
+            self.cleaned_on = today
+            self.store.cleanup(now, today)
         # For /health: the scheduler is alive.
         self.last_tick = now
 
     async def remind(self, task: Task, now: int) -> None:
         assert task.next_at is not None
         text, buttons = views.reminder(task, self.settings.allowed)
+        prefs = self.prefs(task.assignee_id)
         pushed = 0
-        if self.push:
+        if self.push and prefs.channel in ("both", "push"):
             pushed = await self.push.send(task.assignee_id, views.push_payload(task, self.settings.allowed))
         msg_id = None
-        try:
-            msg_id = await self.tg.send(task.assignee_id, text, buttons)
-        except TelegramError as e:
-            log.warning("Reminder %s not sent to Telegram: %s", task.id, e)
-            if not pushed:
-                self.store.retry_later(task.id, task.next_at, now + RETRY_SECONDS)
-                return
-        if not self.store.sent(task.id, task.next_at, msg_id, self.next_nag(now, task.nags)):
+        # "Only push" with no browser that took it: Telegram after all.
+        if prefs.channel != "push" or not pushed:
+            try:
+                msg_id = await self.tg.send(task.assignee_id, text, buttons)
+            except TelegramError as e:
+                log.warning("Reminder %s not sent to Telegram: %s", task.id, e)
+                if not pushed:
+                    self.store.retry_later(task.id, task.next_at, now + RETRY_SECONDS)
+                    return
+        if not self.store.sent(task.id, task.next_at, msg_id, self.next_nag(now, task.nags, prefs)):
             # Done or snoozed while it was being sent: the new message is stale.
             if msg_id:
                 await self.tg.edit(task.assignee_id, msg_id, text)
@@ -108,17 +123,34 @@ class Scheduler:
         if msg_id and task.msg_id:
             await self.tg.delete(task.assignee_id, task.msg_id)
 
+    async def tell_askers(self, now: int) -> None:
+        """"⏳ Лена ещё не отметила …": once per task, not at night."""
+        s = self.settings
+        hour = datetime.datetime.fromtimestamp(now, s.tz).hour
+        for task in self.store.overdue_for_askers(now - ASKER_AFTER_SECONDS):
+            p = self.prefs(task.owner_id)
+            if in_quiet_hours(hour, p.quiet_start, p.quiet_end):
+                continue
+            self.store.mark_asker_told(task.id)
+            if task.owner_id in s.allowed:
+                text, buttons = views.still_open(task, s.allowed.get(task.assignee_id, "?"), s.tz, now)
+                try:
+                    await self.tg.send(task.owner_id, text, buttons)
+                except TelegramError as e:
+                    log.warning("Asker %s not told: %s", task.owner_id, e)
+
     async def review_invites(self, now: int) -> None:
         """Once a week: "разберём входящие?" to whoever has something to sort."""
         s = self.settings
-        if s.review_hour < 0:
-            return
         moment = datetime.datetime.fromtimestamp(now, s.tz)
-        if moment.weekday() != s.review_weekday or not s.review_hour <= moment.hour < s.review_hour + DIGEST_WINDOW_HOURS:
+        if moment.weekday() != s.review_weekday:
             return
         year, week, _ = moment.isocalendar()
         key = f"review-{year}-W{week:02d}"
         for user_id in s.allowed:
+            hour = self.prefs(user_id).review_hour
+            if hour < 0 or not hour <= moment.hour < hour + DIGEST_WINDOW_HOURS:
+                continue
             if self.store.digest_sent(user_id, key):
                 continue
             tasks = self.store.to_review(user_id, now)
@@ -135,13 +167,12 @@ class Scheduler:
 
     async def digests(self, now: int) -> None:
         s = self.settings
-        if s.digest_hour < 0:
-            return
         moment = datetime.datetime.fromtimestamp(now, s.tz)
-        if not s.digest_hour <= moment.hour < s.digest_hour + DIGEST_WINDOW_HOURS:
-            return
         day, day_end = moment.date().isoformat(), at_hour(now, s.tz, 0, days=1)
         for user_id in s.allowed:
+            hour = self.prefs(user_id).digest_hour
+            if hour < 0 or not hour <= moment.hour < hour + DIGEST_WINDOW_HOURS:
+                continue
             if self.store.digest_sent(user_id, day):
                 continue
             found = views.digest(self.store.open_for(user_id), s.tz, now, day_end, day, s.web_url)

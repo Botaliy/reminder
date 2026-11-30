@@ -6,8 +6,9 @@ Callback data is "action:task_id[:arg]", well under Telegram's 64 bytes.
 from zoneinfo import ZoneInfo
 
 from app.db import Task
+from app.prefs import CHANNEL_LABELS, Prefs
 from app.telegram import Buttons, esc
-from app.times import REPEAT_LABELS, quick_picks, show
+from app.times import REPEAT_LABELS, quick_picks, repeat_label, show
 
 HELP = (
     "Напиши, что и когда напомнить, обычными словами:\n"
@@ -23,7 +24,8 @@ HELP = (
     "/review — разобрать входящие и «когда-нибудь» (бот сам предложит в воскресенье)\n"
     "/lists — списки, /newlist Название — новый список\n"
     "/share Покупки Лена — открыть список, /unshare — закрыть\n"
-    "/calendar — задачи в Календаре iPhone, Mac или Google"
+    "/calendar — задачи в Календаре iPhone, Mac или Google\n"
+    "/settings — время сводки, тихие часы, куда присылать напоминания"
 )
 LIMIT_REACHED = "На сегодня лимит разборов исчерпан, завтра снова заработает. Время можно выбрать кнопками."
 PICK_WITH_BUTTONS = "ИИ сейчас не отвечает, не могу разобрать время. Выбери кнопкой выше или попробуй через минуту."
@@ -61,7 +63,7 @@ def _tag(list_name: str | None) -> str:
 
 
 def _repeat(task: Task) -> str:
-    return f" 🔁 <i>{REPEAT_LABELS[task.repeat]}</i>" if task.repeat in REPEAT_LABELS else ""
+    return f" 🔁 <i>{repeat_label(task.repeat, task.repeat_every)}</i>" if task.repeat in REPEAT_LABELS else ""
 
 
 # From this reminder on they come daily: ask whether it still matters.
@@ -147,6 +149,44 @@ def ask_when(task: Task, tz: ZoneInfo, now: int) -> tuple[str, Buttons]:
     return (
         f"Когда напомнить: {esc(task.text)}?\nВыбери или напиши, например «в пятницу в 18».",
         [picks[:2], picks[2:], [("💭 Когда-нибудь", f"sd:{task.id}"), ("📥 Без времени", f"at:{task.id}:0")]],
+    )
+
+
+def moved(task: Task, tz: ZoneInfo, now: int) -> str:
+    """The old reminder message, once the task got another time."""
+    when = show(task.due_at, tz, now) if task.due_at is not None else ("когда-нибудь" if task.someday else "без времени")
+    return f"🕐 Перенесено на {when}: {esc(task.text)}"
+
+
+def moved_by(task: Task, who: str, tz: ZoneInfo, now: int) -> str:
+    """To the person it's for, when someone else changed its time."""
+    when = show(task.due_at, tz, now) if task.due_at is not None else "без времени"
+    return f"🕐 {esc(who)} перенёс(ла) {when}: {esc(task.text)}"
+
+
+def still_open(task: Task, who: str, tz: ZoneInfo, now: int) -> tuple[str, Buttons]:
+    """To the asker: the other one hasn't ticked it off hours after its time."""
+    when = show(task.due_at, tz, now) if task.due_at is not None else ""
+    return (
+        f"⏳ {esc(who)} ещё не отметил(а): {esc(task.text)} <i>(было {when})</i>",
+        [[("✅ Уже сделано", f"done:{task.id}"), ("🕐 Перенести", f"edit:{task.id}")]],
+    )
+
+
+def settings_view(p: Prefs) -> tuple[str, Buttons]:
+    """/settings: each button moves its setting to the next choice."""
+    def hour(h: int) -> str:
+        return "выкл." if h < 0 else f"{h}:00"
+
+    quiet = "выкл." if p.quiet_start == p.quiet_end else f"{p.quiet_start}:00–{p.quiet_end}:00"
+    return (
+        "⚙️ <b>Мои настройки</b>\nНажимай на кнопку — значение меняется по кругу.",
+        [
+            [(f"☀️ Утренняя сводка: {hour(p.digest_hour)}", "st:0:digest")],
+            [(f"🗂 Разбор недели (вс): {hour(p.review_hour)}", "st:0:review")],
+            [(f"🌙 Тихие часы: {quiet}", "st:0:quiet")],
+            [(f"📨 Напоминания: {CHANNEL_LABELS[p.channel]}", "st:0:channel")],
+        ],
     )
 
 

@@ -78,10 +78,11 @@ class FakeMessages:
 def parsed(
     is_task: bool, text: str, due: str | None, repeat: str | None = None, assignee: str | None = None,
     list: str | None = None, someday: bool = False, important: bool = False, command: bool = False,
+    others: list[str] | None = None, every: int = 1,
 ) -> Parsed:
     return Parsed(  # type: ignore[arg-type]
         is_task=is_task, text=text, due=due, repeat=repeat, assignee=assignee, list=list, someday=someday,
-        important=important, command=command,
+        important=important, command=command, others=others or [], every=every,
     )
 
 

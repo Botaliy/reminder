@@ -8,7 +8,7 @@ checks the time it got: in the future, not absurdly far.
 
 import datetime
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -21,6 +21,8 @@ log = logging.getLogger("reminders.parse")
 
 MAX_INPUT_CHARS = 500
 MAX_TEXT_CHARS = 300
+# More tasks from one message than this are left out (each is another AI request).
+MAX_OTHERS = 5
 MAX_AHEAD = datetime.timedelta(days=5 * 365)
 # "в 10" said at 10:00:30 is not in the past yet.
 PAST_GRACE_SECONDS = 120
@@ -38,8 +40,11 @@ SYSTEM = """Ты разбираешь короткие сообщения для
 «купить фильтр для воды». Язык сообщения сохраняй.
 - due: когда напомнить, местное время в формате YYYY-MM-DDTHH:MM, или null, если время не названо.
 - repeat: если просят повторять — "daily" (каждый день), "weekdays" (по будням), "weekly" \
-(каждую неделю или «каждый понедельник»), "monthly" (каждый месяц, «каждое 5-е число»); иначе null. \
-Для повторяющейся задачи due — ближайший раз; если время не названо, 09:00.
+(каждую неделю или «каждый понедельник»), "monthly" (каждый месяц, «каждое 5-е число»), "yearly" \
+(каждый год, «день рождения 5 марта»); иначе null. Для повторяющейся задачи due — ближайший раз; \
+если время не названо, 09:00.
+- every: раз во сколько единиц повторять: «каждые 2 недели» — weekly и 2, «раз в 3 месяца» — \
+monthly и 3, «через день» — daily и 2; обычно 1.
 - assignee: кому напомнить. Если просят напомнить другому человеку («напомни Лене», «скажи \
 Саше») — его имя ровно так, как оно написано в списке людей в запросе; если про себя или \
 человека нет в списке — null.
@@ -48,6 +53,10 @@ SYSTEM = """Ты разбираешь короткие сообщения для
 или списков нет — null.
 - someday: true, если человек сам говорит, что срока нет («когда-нибудь», «как-нибудь», \
 «при случае», «на будущее»); иначе false.
+- others: если в сообщении несколько отдельных дел («купить молоко, в 6 позвонить маме, завтра \
+отчёт»), все поля выше — только про первое, а остальные перечисли тут, каждое отдельной фразой \
+вместе с его временем, словами человека («в 6 позвонить маме», «завтра отчёт»). Одно дело с \
+подробностями («купить молоко, хлеб и сыр») — это одно дело, others пустой.
 - important: true, если человек подчёркивает важность или срочность («важно», «срочно», \
 «обязательно», «не забыть ни в коем случае»); иначе false. Эти слова в text не пиши.
 
@@ -73,11 +82,13 @@ class Parsed(BaseModel):
     text: str
     due: str | None
     # Required, nullable: structured output always fills every field.
-    repeat: Literal["daily", "weekdays", "weekly", "monthly"] | None
+    repeat: Literal["daily", "weekdays", "weekly", "monthly", "yearly"] | None
+    every: int
     assignee: str | None
     list: str | None
     someday: bool
     important: bool
+    others: list[str]
 
 
 @dataclass
@@ -86,11 +97,13 @@ class Result:
     text: str
     due_at: int | None  # None: no time given, or one that didn't make sense
     repeat: str | None = None  # only with a due_at
+    every: int = 1
     assignee: str | None = None  # one of the names given, or None: the writer
     list_name: str | None = None  # one of the lists given
     someday: bool = False
     important: bool = False
     command: bool = False
+    others: list[str] = field(default_factory=list)  # more tasks in the same message, as phrases
     input_tokens: int = 0
     output_tokens: int = 0
 
@@ -167,11 +180,13 @@ class Parser:
             text=text,
             due_at=due_at,
             repeat=parsed.repeat if due_at is not None else None,
+            every=max(1, min(parsed.every, 99)) if parsed.repeat and due_at is not None else 1,
             assignee=assignee,
             list_name=list_name,
             someday=parsed.someday and due_at is None,
             important=parsed.important,
             command=parsed.command and not parsed.is_task,
+            others=[" ".join(o.split())[:MAX_INPUT_CHARS] for o in parsed.others if o.strip()][:MAX_OTHERS],
             input_tokens=response.usage.input_tokens,
             output_tokens=response.usage.output_tokens,
         )

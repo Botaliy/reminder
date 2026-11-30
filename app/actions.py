@@ -102,8 +102,8 @@ async def close_task(
     they're told."""
     if status == DONE and task.repeat and task.due_at is not None:
         day = task.repeat_day or local(task.due_at, settings.tz).day
-        next_due = next_occurrence(task.due_at, task.repeat, settings.tz, now, day)
-        if not store.advance(task.id, next_due, now, day if task.repeat == "monthly" else None):
+        next_due = next_occurrence(task.due_at, task.repeat, settings.tz, now, day, task.repeat_every)
+        if not store.advance(task.id, next_due, now, day if task.repeat in ("monthly", "yearly") else None):
             return None
         view = views.done_repeating(task, next_due, settings.tz, now)
     else:
@@ -120,6 +120,20 @@ async def close_task(
             await tell(tg, person, views.closed_by(task, who, status))
     return view
 
+
+
+async def retimed(
+    store: Store, tg: Telegram, settings: Settings, before: Task, by: int, now: int, skip_msg: int | None = None,
+) -> None:
+    """After a task's time changed: its live reminder stops offering stale
+    buttons, and the person it's for hears if someone else moved it."""
+    task = store.get(before.id)
+    if not task or task.due_at == before.due_at:
+        return
+    if before.msg_id and before.msg_id != skip_msg:
+        await tg.edit(before.assignee_id, before.msg_id, views.moved(task, settings.tz, now))
+    if by != task.assignee_id:
+        await tell(tg, task.assignee_id, views.moved_by(task, settings.allowed.get(by, "?"), settings.tz, now))
 
 
 # --- commands about existing tasks --------------------------------------------
@@ -177,6 +191,8 @@ async def apply_steps(store: Store, tg: Telegram, settings: Settings, user_id: i
             ok = False
             if step.kind == "move":
                 ok = store.set_due(task.id, step.due_at)
+                if ok:
+                    await retimed(store, tg, settings, task, user_id, now)
             elif step.kind in ("done", "delete"):
                 ok = await close_task(store, tg, settings, task, DONE if step.kind == "done" else CANCELLED, now, by=user_id) is not None
             elif step.kind == "list":

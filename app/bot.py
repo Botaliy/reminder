@@ -27,9 +27,13 @@ from dataclasses import dataclass
 
 from app import views
 from app.actions import (
-    LimitReached, PendingPlans, apply_steps, assignee_id, close_task, created, list_id, plan_for, read_message, tell,
+    LimitReached, PendingPlans, apply_steps, assignee_id, close_task, created, list_id, plan_for, read_message, retimed,
+    tell,
 )
 from app.config import Settings
+from app.prefs import (
+    CHANNELS, DIGEST_CHOICES, QUIET_CHOICES, REVIEW_CHOICES, next_choice, prefs_of,
+)
 from app.db import CANCELLED, DONE, OPEN, Store, Task
 from app.parse import MAX_TEXT_CHARS, ParseError, Parser
 from app.telegram import Telegram, TelegramError
@@ -138,6 +142,9 @@ class Bot:
                 lists = self.store.lists_of(user_id, self.now())
                 counts = self.store.list_counts(user_id)
                 await self.tg.send(user_id, views.lists_view(lists, counts, user_id, self.settings.allowed))
+            elif command == "/settings":
+                text, buttons = views.settings_view(prefs_of(self.store, self.settings, user_id))
+                await self.tg.send(user_id, text, buttons)
             elif command == "/calendar":
                 await self.send_calendar(user_id, new=arg.strip() == "new")
             elif command in ("/share", "/unshare"):
@@ -196,10 +203,23 @@ class Bot:
                 user_id, "Не понял, что напомнить. Например: <i>завтра в 10 позвонить в банк</i>.",
             )
             return
+        await self.create(user_id, result, now)
+        # "купить молоко, в 6 позвонить маме": each of the others on its own.
+        for phrase in result.others:
+            try:
+                more = await read_message(self.store, self.parser, self.settings, user_id, phrase, now)
+            except (LimitReached, ParseError) as e:
+                await self.save_as_is(user_id, phrase, now, limit=isinstance(e, LimitReached))
+                continue
+            if more.is_task:
+                await self.create(user_id, more, now)
+
+    async def create(self, user_id: int, result, now: int) -> None:
         for_whom = assignee_id(self.settings, user_id, result.assignee)
         task = self.store.add(
             user_id, for_whom, result.text, result.due_at, now, result.repeat,
             list_id(self.store, user_id, result.list_name, self.settings.allowed), result.someday, result.important,
+            result.every,
         )
         await created(self.tg, self.settings, task, now, self.store)
         if task.due_at is None and not task.someday:
@@ -224,8 +244,9 @@ class Bot:
                 await self.tg.send(user_id, views.NO_TIME_HEARD)
             return sure
         self.store.set_due(task.id, result.due_at)
+        await retimed(self.store, self.tg, self.settings, task, user_id, now)
         if result.repeat:
-            self.store.set_repeat(task.id, result.repeat)
+            self.store.set_repeat(task.id, result.repeat, result.every)
         await self.send_planned(user_id, task.id, now)
         return True
 
@@ -328,6 +349,21 @@ class Bot:
                 done = await apply_steps(self.store, self.tg, self.settings, user_id, steps, self.now())
                 await self.tg.edit(message["chat"]["id"], message["message_id"], done)
             return
+        if action == "st" and user_id in self.settings.allowed and message:
+            p = prefs_of(self.store, self.settings, user_id)
+            if arg == "digest":
+                self.store.set_user_settings(user_id, digest_hour=next_choice(DIGEST_CHOICES, p.digest_hour))
+            elif arg == "review":
+                self.store.set_user_settings(user_id, review_hour=next_choice(REVIEW_CHOICES, p.review_hour))
+            elif arg == "quiet":
+                start, end = next_choice(QUIET_CHOICES, (p.quiet_start, p.quiet_end))
+                self.store.set_user_settings(user_id, quiet_start=start, quiet_end=end)
+            elif arg == "channel":
+                self.store.set_user_settings(user_id, channel=next_choice(CHANNELS, p.channel))
+            await self.tg.answer(query["id"])
+            text, buttons = views.settings_view(prefs_of(self.store, self.settings, user_id))
+            await self.tg.edit(message["chat"]["id"], message["message_id"], text, buttons)
+            return
         if action == "rv" and user_id in self.settings.allowed and message:
             await self.on_review(query["id"], user_id, task_id, arg, message)
             return
@@ -342,8 +378,8 @@ class Bot:
         chat_id, message_id, now = message["chat"]["id"], message["message_id"], self.now()
         from_list = arg == "l"
         if action == "undo":
-            s = self.settings
-            nag_at = after_quiet_hours(now + 1800, s.tz, s.quiet_start, s.quiet_end)
+            p = prefs_of(self.store, self.settings, task.assignee_id)
+            nag_at = after_quiet_hours(now + 1800, self.settings.tz, p.quiet_start, p.quiet_end)
             if self.store.reopen(task.id, now, nag_at):
                 await self.tg.answer(query["id"], "Вернул")
             else:
@@ -408,6 +444,7 @@ class Bot:
             await self.tg.edit(chat_id, message_id, text, buttons)
             return
         self.store.set_due(task.id, due_at)
+        await retimed(self.store, self.tg, self.settings, task, user_id, now, skip_msg=message_id)
         if due_at is None:
             self.store.set_someday(task.id, False)  # "Без времени": the inbox
         if (w := self.waiting.get(user_id)) and w.task_id == task.id:
@@ -472,6 +509,7 @@ class Bot:
         if what in ("tmr", "mon"):
             due = at_hour(now, self.tz, MORNING_HOUR, days=1) if what == "tmr" else next_weekday_at(now, self.tz, 0, MORNING_HOUR)
             self.store.set_due(task.id, due)
+            await retimed(self.store, self.tg, self.settings, task, user_id, now)
         elif what == "sd":
             if task.due_at is not None:
                 self.store.set_due(task.id, None)
