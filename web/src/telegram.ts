@@ -20,11 +20,12 @@ declare global {
   }
 }
 
-const launchedFromTelegram =
-  location.hash.includes("tgWebAppData") || sessionStorage.getItem("__telegram__initParams") !== null;
+function launchedFromTelegram(): boolean {
+  return location.hash.includes("tgWebAppData") || sessionStorage.getItem("__telegram__initParams") !== null;
+}
 
 export async function loadTelegram(): Promise<TgWebApp | null> {
-  if (!launchedFromTelegram) return null;
+  if (!launchedFromTelegram()) return null;
   await new Promise<void>((resolve) => {
     const script = document.createElement("script");
     script.src = "https://telegram.org/js/telegram-web-app.js";

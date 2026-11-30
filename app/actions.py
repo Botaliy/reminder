@@ -103,11 +103,11 @@ async def close_task(
     if status == DONE and task.repeat and task.due_at is not None:
         day = task.repeat_day or local(task.due_at, settings.tz).day
         next_due = next_occurrence(task.due_at, task.repeat, settings.tz, now, day, task.repeat_every)
-        if not store.advance(task.id, next_due, now, day if task.repeat in ("monthly", "yearly") else None):
+        if not store.advance(task.id, next_due, now, day if task.repeat in ("monthly", "yearly") else None, by=by):
             return None
         view = views.done_repeating(task, next_due, settings.tz, now)
     else:
-        if not store.finish(task.id, status, now):
+        if not store.finish(task.id, status, now, by=by):
             return None
         view = views.done(task) if status == DONE else views.deleted(task)
 

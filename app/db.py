@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     checklist   TEXT    NOT NULL DEFAULT '[]', -- JSON: [{"text": ..., "done": bool}]
     copy_of     INTEGER,                    -- a done time of a repeating task: the task it came from
     repeat_every INTEGER NOT NULL DEFAULT 1, -- "каждые 2 недели": 2
-    asker_told  INTEGER NOT NULL DEFAULT 0  -- the asker heard it's still not done
+    asker_told  INTEGER NOT NULL DEFAULT 0, -- the asker heard it's still not done
+    done_by     INTEGER                     -- who ticked it off or deleted it
 );
 CREATE INDEX IF NOT EXISTS tasks_due ON tasks (status, next_at);
 CREATE INDEX IF NOT EXISTS tasks_assignee ON tasks (assignee_id, status);
@@ -140,6 +141,7 @@ MIGRATIONS = [
     ("tasks", "copy_of", "INTEGER"),
     ("tasks", "repeat_every", "INTEGER NOT NULL DEFAULT 1"),
     ("tasks", "asker_told", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "done_by", "INTEGER"),
 ]
 MAX_NOTES = 4000
 MAX_CHECKLIST = 50
@@ -186,6 +188,7 @@ class Task:
     copy_of: int | None = None
     repeat_every: int = 1
     asker_told: int = 0
+    done_by: int | None = None
 
     def items(self) -> list[dict]:
         try:
@@ -299,11 +302,11 @@ class Store:
             (next_at, task_id, OPEN, was_next_at),
         )
 
-    def finish(self, task_id: int, status: str, now: int) -> bool:
-        """Done or cancelled; False if it was finished already."""
+    def finish(self, task_id: int, status: str, now: int, by: int | None = None) -> bool:
+        """Done or cancelled (by whom); False if it was finished already."""
         cur = self.db.execute(
-            "UPDATE tasks SET status = ?, done_at = ?, next_at = NULL WHERE id = ? AND status = ?",
-            (status, now, task_id, OPEN),
+            "UPDATE tasks SET status = ?, done_at = ?, next_at = NULL, done_by = ? WHERE id = ? AND status = ?",
+            (status, now, by, task_id, OPEN),
         )
         return cur.rowcount > 0
 
@@ -357,18 +360,20 @@ class Store:
         )
         return cur.rowcount > 0
 
-    def advance(self, task_id: int, next_due: int, now: int, repeat_day: int | None = None) -> bool:
+    def advance(
+        self, task_id: int, next_due: int, now: int, repeat_day: int | None = None, by: int | None = None,
+    ) -> bool:
         """A repeating task is done this time: a done copy goes to history and
         the task itself moves to its next time."""
         self.db.execute("BEGIN")
         try:
             cur = self.db.execute(
                 """INSERT INTO tasks (owner_id, assignee_id, text, due_at, nags, status, created_at, done_at, list_id,
-                                      important, notes, checklist, copy_of)
+                                      important, notes, checklist, copy_of, done_by)
                    SELECT owner_id, assignee_id, text, due_at, nags, ?, created_at, ?, list_id,
-                          important, notes, checklist, id FROM tasks
+                          important, notes, checklist, id, ? FROM tasks
                    WHERE id = ? AND status = ? AND repeat IS NOT NULL""",
-                (DONE, now, task_id, OPEN),
+                (DONE, now, by, task_id, OPEN),
             )
             if cur.rowcount:
                 # The next time starts with the checklist unticked.

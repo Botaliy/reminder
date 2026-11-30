@@ -24,6 +24,8 @@ export type Task = {
   repeat_every: number;
   /** A done time of a repeating task: it can't be brought back on its own. */
   is_copy: boolean;
+  /** Who ticked it off (or deleted it). */
+  done_by: number | null;
 };
 
 export type ChecklistItem = { text: string; done: boolean };

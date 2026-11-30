@@ -62,6 +62,17 @@ export function dayTitle(ts: number, now: number): string {
   return days === 0 ? `Сегодня, ${name}` : days === 1 ? `Завтра, ${name}` : name;
 }
 
+/** "Сегодня", "Вчера", "пт, 27 ноя": a day heading in the done list. */
+export function doneDayTitle(ts: number, now: number): string {
+  const days = dayDiff(ts, now);
+  if (days === 0) return "Сегодня";
+  if (days === -1) return "Вчера";
+  const d = date(ts);
+  let name = `${WEEKDAYS[d.getDay()]}, ${d.getDate()} ${MONTHS[d.getMonth()]}`;
+  if (d.getFullYear() !== date(now).getFullYear()) name += ` ${d.getFullYear()}`;
+  return name;
+}
+
 /** For <input type="datetime-local">. */
 export function toInput(ts: number): string {
   const d = date(ts);

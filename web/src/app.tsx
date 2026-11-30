@@ -1,7 +1,7 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { api, ApiError, type Channel, type ChecklistItem, type Prefs, REPEAT_LABELS, type Repeat, repeatLabel, type Task } from "./api";
-import { clock, dayKey, dayTitle, fromInput, quickPicks, showDue, toInput } from "./format";
+import { clock, dayKey, dayTitle, doneDayTitle, fromInput, quickPicks, showDue, toInput } from "./format";
 import { Icon, type IconName } from "./icons";
 import { disablePush, enablePush, pushState, type PushState } from "./push";
 import {
@@ -733,7 +733,7 @@ function TaskRow({ task }: { task: Task }) {
   );
 }
 
-function DoneRow({ task, when, children }: { task: Task; when: string | null | 0; children?: ComponentChildren }) {
+function DoneRow({ task, when, who, children }: { task: Task; when: string | null | 0; who?: string; children?: ComponentChildren }) {
   return (
     <li class="task done">
       <div class="task-in">
@@ -742,9 +742,15 @@ function DoneRow({ task, when, children }: { task: Task; when: string | null | 0
         </span>
         <span class="body">
           <span class="text">{task.text}</span>
-          {when && (
+          {(when || who) && (
             <span class="meta">
-              <span class="m">{when}</span>
+              {when && <span class="m">{when}</span>}
+              {who && (
+                <span class="m">
+                  <Icon name="user" />
+                  {who}
+                </span>
+              )}
             </span>
           )}
         </span>
@@ -756,20 +762,42 @@ function DoneRow({ task, when, children }: { task: Task; when: string | null | 0
 
 function DoneList() {
   if (doneTasks.value.length === 0) return <Empty icon="check" title="Здесь появится то, что сделано" />;
+  // By day, latest first (the server sends them in that order).
+  const days: { title: string; tasks: Task[] }[] = [];
+  for (const task of doneTasks.value) {
+    const title = task.done_at ? doneDayTitle(task.done_at, now.value) : "Раньше";
+    if (days.at(-1)?.title !== title) days.push({ title, tasks: [] });
+    days.at(-1)!.tasks.push(task);
+  }
   return (
-    <ul class="tasks">
-      {doneTasks.value.map((task) => (
-        <DoneRow key={task.id} task={task} when={task.done_at && showDue(task.done_at, now.value)}>
-          {/* A done time of a repeating task: the task itself is already waiting for the next time. */}
-          {!task.is_copy && (
-            <button class="link" onClick={() => reopenTask(task)}>
-              <Icon name="undo" />
-              Вернуть
-            </button>
-          )}
-        </DoneRow>
+    <>
+      {days.map((day) => (
+        <section class="block" key={day.title}>
+          <h2 class="block-title">
+            {day.title}
+            <span class="block-count">{day.tasks.length}</span>
+          </h2>
+          <ul class="tasks">
+            {day.tasks.map((task) => (
+              <DoneRow
+                key={task.id}
+                task={task}
+                when={task.done_at && clock(task.done_at)}
+                who={task.done_by && task.done_by !== me.value?.id ? personName(task.done_by) : undefined}
+              >
+                {/* A done time of a repeating task: the task itself is already waiting for the next time. */}
+                {!task.is_copy && (
+                  <button class="link" onClick={() => reopenTask(task)}>
+                    <Icon name="undo" />
+                    Вернуть
+                  </button>
+                )}
+              </DoneRow>
+            ))}
+          </ul>
+        </section>
       ))}
-    </ul>
+    </>
   );
 }
 
@@ -1005,10 +1033,15 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
               <li key={i}>
                 <label>
                   <input
+                    class="visually-hidden"
                     type="checkbox"
                     checked={item.done}
                     onChange={() => setItems(items.map((it, j) => (j === i ? { ...it, done: !it.done } : it)))}
                   />
+                  {/* Drawn, not native: the tick takes the theme's button text colour. */}
+                  <span class="box" aria-hidden="true">
+                    <Icon name="check" />
+                  </span>
                   <span class={item.done ? "done" : ""}>{item.text}</span>
                 </label>
                 <button class="icon-button small" title="Убрать пункт" aria-label="Убрать пункт" onClick={() => setItems(items.filter((_, j) => j !== i))}>

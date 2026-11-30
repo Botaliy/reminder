@@ -21,4 +21,9 @@ RUN uv sync --frozen --no-dev --compile-bytecode
 # Run the venv directly: "uv run" would keep an extra process in memory.
 ENV PATH="/app/.venv/bin:$PATH"
 
+# Not root: the data directory on the host belongs to uid 1000
+# (chown -R 1000:1000 data once, see the README).
+RUN useradd --uid 1000 --no-create-home --shell /usr/sbin/nologin app
+USER app
+
 CMD ["python", "-m", "app.main"]

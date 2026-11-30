@@ -100,7 +100,7 @@ def task_json(task: Task, list_names: dict[int, str] | None = None) -> dict:
         "list_id": task.list_id, "list_name": (list_names or {}).get(task.list_id) if task.list_id else None,
         "someday": bool(task.someday), "planned_on": task.planned_on, "important": bool(task.important),
         "notes": task.notes, "checklist": task.items(), "is_copy": task.copy_of is not None,
-        "repeat_every": task.repeat_every,
+        "repeat_every": task.repeat_every, "done_by": task.done_by,
         "id": task.id, "text": task.text, "due_at": task.due_at, "status": task.status,
         "nags": task.nags, "created_at": task.created_at, "done_at": task.done_at,
         "repeat": task.repeat, "owner_id": task.owner_id, "assignee_id": task.assignee_id,
