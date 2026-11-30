@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { api, ApiError, REPEAT_LABELS, type Repeat, type Task } from "./api";
-import { fromInput, quickPicks, showDue, toInput } from "./format";
+import { api, ApiError, type ChecklistItem, REPEAT_LABELS, type Repeat, type Task } from "./api";
+import { dayKey, dayTitle, fromInput, quickPicks, showDue, toInput } from "./format";
 import { disablePush, enablePush, pushState, type PushState } from "./push";
 import {
-  addList, addTask, type Changes, closeTask, doneTasks, editing, groups, listFilter, logout, me, now, offline,
-  openTasks, reopenTask,
+  addList, addTask, type Changes, closeTask, doneTasks, editing, found, groups, listFilter, logout, me, myDay, now,
+  offline, openTasks, query, reopenTask, search, type Tab, week,
   saveTask, showTab, showToast, start, tab, toast,
 } from "./state";
 import { initDataStale, tgInitData } from "./telegram";
@@ -119,17 +119,44 @@ function Main() {
         )}
       </header>
       {offline.value && <div class="offline">Нет связи — показываю, что было в прошлый раз</div>}
-      <nav class="tabs">
-        <button class={tab.value === "open" ? "active" : ""} onClick={() => showTab("open")}>
-          Активные{openTasks.value.length > 0 && <span class="count">{openTasks.value.length}</span>}
-        </button>
-        <button class={tab.value === "done" ? "active" : ""} onClick={() => showTab("done")}>
-          Сделано
-        </button>
-      </nav>
-      {tab.value === "open" && <ListFilter />}
-      <main>{tab.value === "open" ? <OpenList /> : <DoneList />}</main>
-      {tab.value === "open" && <AddBar />}
+      <input
+        class="search"
+        type="search"
+        placeholder="🔍 Поиск по задачам и заметкам"
+        value={query.value}
+        onInput={(e) => search(e.currentTarget.value)}
+      />
+      {query.value.trim() ? (
+        <main>
+          <SearchResults />
+        </main>
+      ) : (
+        <>
+          <nav class="tabs">
+            {(
+              [
+                ["day", "Мой день", myDay.value.length],
+                ["open", "Все", openTasks.value.length],
+                ["week", "Неделя", 0],
+                ["done", "Сделано", 0],
+              ] as [Tab, string, number][]
+            ).map(([key, label, count]) => (
+              <button key={key} class={tab.value === key ? "active" : ""} onClick={() => showTab(key)}>
+                {label}
+                {count > 0 && <span class="count">{count}</span>}
+              </button>
+            ))}
+          </nav>
+          {tab.value === "open" && <ListFilter />}
+          <main>
+            {tab.value === "day" && <MyDay />}
+            {tab.value === "open" && <OpenList />}
+            {tab.value === "week" && <Week />}
+            {tab.value === "done" && <DoneList />}
+          </main>
+        </>
+      )}
+      {tab.value !== "done" && <AddBar />}
       {editing.value && <EditSheet key={editing.value.task.id} task={editing.value.task} askWhen={editing.value.askWhen} />}
       {toast.value && (
         <div class="toast" role="status">
@@ -212,6 +239,66 @@ function ListFilter() {
   );
 }
 
+function MyDay() {
+  if (myDay.value.length === 0) {
+    return (
+      <div class="empty">
+        <p>На сегодня ничего.</p>
+        <p class="muted">Открой задачу во «Все» и нажми «☀️ В мой день» — или добавь новую внизу.</p>
+      </div>
+    );
+  }
+  return (
+    <ul class="tasks">
+      {myDay.value.map((task) => (
+        <TaskRow key={task.id} task={task} />
+      ))}
+    </ul>
+  );
+}
+
+function Week() {
+  return (
+    <>
+      {week.value.map(({ noon, tasks }) => (
+        <section key={noon}>
+          <h2>{dayTitle(noon, now.value)}</h2>
+          {tasks.length === 0 ? (
+            <p class="muted small day-empty">свободно</p>
+          ) : (
+            <ul class="tasks">
+              {tasks.map((task) => (
+                <TaskRow key={task.id} task={task} />
+              ))}
+            </ul>
+          )}
+        </section>
+      ))}
+    </>
+  );
+}
+
+function SearchResults() {
+  if (found.value.length === 0) return <div class="empty muted">Ничего не нашлось.</div>;
+  return (
+    <ul class="tasks">
+      {found.value.map((task) =>
+        task.status === "open" ? (
+          <TaskRow key={task.id} task={task} />
+        ) : (
+          <li class="task done" key={task.id}>
+            <span class="check checked" />
+            <span class="body">
+              <span class="text">{task.text}</span>
+              {task.done_at && <span class="when">сделано {showDue(task.done_at, now.value)}</span>}
+            </span>
+          </li>
+        ),
+      )}
+    </ul>
+  );
+}
+
 function OpenList() {
   if (openTasks.value.length === 0) {
     return (
@@ -252,13 +339,19 @@ function TaskRow({ task }: { task: Task }) {
     <li class="task">
       <button class="check" aria-label="Готово" onClick={() => closeTask(task, "done")} />
       <button class="body" onClick={() => (editing.value = { task, askWhen: false })}>
-        <span class="text">{task.text}</span>
+        <span class="text">
+          {task.important && <span class="star">⭐ </span>}
+          {task.text}
+        </span>
         <span class={`when ${overdue ? "alert" : ""}`}>
           {task.due_at === null ? (task.someday ? "когда-нибудь" : "без времени") : showDue(task.due_at, now.value)}
           {overdue && task.nags > 0 && " · напоминаю"}
           {task.repeat && ` · 🔁 ${REPEAT_LABELS[task.repeat].toLowerCase()}`}
           {people}
           {task.list_name && listFilter.value === null && ` · ${task.list_name}`}
+          {task.checklist.length > 0 && ` · ☑ ${task.checklist.filter((i) => i.done).length}/${task.checklist.length}`}
+          {task.notes && " · 📝"}
+          {task.due_at === null && task.planned_on === dayKey(now.value) && tab.value !== "day" && " · ☀️"}
         </span>
       </button>
     </li>
@@ -323,6 +416,12 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
   const [assignee, setAssignee] = useState(task.assignee_id);
   const [inList, setInList] = useState<number | null>(task.list_id);
   const [someday, setSomeday] = useState(task.someday);
+  const [important, setImportant] = useState(task.important);
+  const [plannedOn, setPlannedOn] = useState<string | null>(task.planned_on);
+  const [notes, setNotes] = useState(task.notes);
+  const [items, setItems] = useState<ChecklistItem[]>(task.checklist);
+  const [newItem, setNewItem] = useState("");
+  const today = dayKey(now.value);
   const [busy, setBusy] = useState(false);
   const lists = me.value?.lists ?? [];
   const people = me.value?.people ?? [];
@@ -358,6 +457,11 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
     if (assignee !== task.assignee_id) changes.assignee_id = assignee;
     if (inList !== task.list_id) changes.list_id = inList;
     if (due === null && someday !== task.someday) changes.someday = someday;
+    if (important !== task.important) changes.important = important;
+    if (plannedOn !== task.planned_on) changes.planned_on = plannedOn;
+    if (notes.trim() !== task.notes) changes.notes = notes.trim();
+    const allItems = newItem.trim() ? [...items, { text: newItem.trim(), done: false }] : items;
+    if (JSON.stringify(allItems) !== JSON.stringify(task.checklist)) changes.checklist = allItems;
     if (Object.keys(changes).length === 0 || (await saveTask(task, changes))) close();
     setBusy(false);
   }
@@ -372,6 +476,18 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
           </button>
         </div>
         <textarea value={text} onInput={(e) => setText(e.currentTarget.value)} rows={2} maxLength={300} />
+        <div class="chips">
+          <button class={`chip ${important ? "on" : ""}`} onClick={() => setImportant(!important)} disabled={busy}>
+            ⭐ Важно
+          </button>
+          <button
+            class={`chip ${plannedOn === today ? "on" : ""}`}
+            onClick={() => setPlannedOn(plannedOn === today ? null : today)}
+            disabled={busy}
+          >
+            ☀️ В мой день
+          </button>
+        </div>
         <div class="chips">
           {quickPicks(now.value).map((pick) => (
             <button key={pick.label} class={`chip ${due === pick.ts ? "on" : ""}`} onClick={() => pickTime(pick.ts)} disabled={busy}>
@@ -442,6 +558,50 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
             </div>
           </div>
         )}
+        <div class="field">
+          <span class="muted small">Чек-лист</span>
+          <ul class="checklist">
+            {items.map((item, i) => (
+              <li key={i}>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={item.done}
+                    onChange={() => setItems(items.map((it, j) => (j === i ? { ...it, done: !it.done } : it)))}
+                  />
+                  <span class={item.done ? "done" : ""}>{item.text}</span>
+                </label>
+                <button class="link muted" aria-label="Убрать пункт" onClick={() => setItems(items.filter((_, j) => j !== i))}>
+                  ✕
+                </button>
+              </li>
+            ))}
+          </ul>
+          <input
+            class="item-input"
+            value={newItem}
+            placeholder="＋ Пункт"
+            maxLength={200}
+            onInput={(e) => setNewItem(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && newItem.trim()) {
+                e.preventDefault();
+                setItems([...items, { text: newItem.trim(), done: false }]);
+                setNewItem("");
+              }
+            }}
+          />
+        </div>
+        <label class="field">
+          <span class="muted small">Заметка</span>
+          <textarea
+            value={notes}
+            onInput={(e) => setNotes(e.currentTarget.value)}
+            rows={3}
+            maxLength={4000}
+            placeholder="Телефон, ссылка, подробности…"
+          />
+        </label>
         <div class="sheet-actions">
           <button class="button danger" onClick={() => (close(), closeTask(task, "delete"))} disabled={busy}>
             Удалить

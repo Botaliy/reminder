@@ -15,7 +15,14 @@ export type Task = {
   list_name: string | null;
   /** No time on purpose ("когда-нибудь"), not just unsorted. */
   someday: boolean;
+  /** A local date ("YYYY-MM-DD") it's planned for, without a time: "my day". */
+  planned_on: string | null;
+  important: boolean;
+  notes: string;
+  checklist: ChecklistItem[];
 };
+
+export type ChecklistItem = { text: string; done: boolean };
 
 export type List = { id: number; name: string };
 

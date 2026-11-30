@@ -233,7 +233,8 @@ def test_digest_once_a_morning(store, settings):
     [digest] = tg.sent  # once; Лена has nothing, so nothing for her
     assert digest["chat_id"] == ME
     assert "позвонить в банк — <i>11:00</i>" in digest["text"]
-    assert "завтрашнее" not in digest["text"] and "Без времени: 1" in digest["text"]
+    assert "завтрашнее" not in digest["text"] and "Во входящих: 1" in digest["text"]
+    assert digest["buttons"][0] == [("🗂 Разобрать входящие", "rv:0:start")]
 
 
 def test_no_digest_late_in_the_day(store, settings):

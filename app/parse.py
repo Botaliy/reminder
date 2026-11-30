@@ -45,6 +45,8 @@ SYSTEM = """Ты разбираешь короткие сообщения для
 или списков нет — null.
 - someday: true, если человек сам говорит, что срока нет («когда-нибудь», «как-нибудь», \
 «при случае», «на будущее»); иначе false.
+- important: true, если человек подчёркивает важность или срочность («важно», «срочно», \
+«обязательно», «не забыть ни в коем случае»); иначе false. Эти слова в text не пиши.
 
 Как считать due (текущее время дано в запросе):
 - «через 20 минут», «через 2 часа» — от текущего времени;
@@ -71,6 +73,7 @@ class Parsed(BaseModel):
     assignee: str | None
     list: str | None
     someday: bool
+    important: bool
 
 
 @dataclass
@@ -82,6 +85,7 @@ class Result:
     assignee: str | None = None  # one of the names given, or None: the writer
     list_name: str | None = None  # one of the lists given
     someday: bool = False
+    important: bool = False
     input_tokens: int = 0
     output_tokens: int = 0
 
@@ -161,6 +165,7 @@ class Parser:
             assignee=assignee,
             list_name=list_name,
             someday=parsed.someday and due_at is None,
+            important=parsed.important,
             input_tokens=response.usage.input_tokens,
             output_tokens=response.usage.output_tokens,
         )

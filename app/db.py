@@ -8,6 +8,7 @@ sent; the writes that matter check the state they expect (see sent()).
 """
 
 import hashlib
+import json
 import secrets
 import sqlite3
 from dataclasses import dataclass
@@ -33,7 +34,11 @@ CREATE TABLE IF NOT EXISTS tasks (
     repeat      TEXT,                       -- one of REPEATS; NULL = once
     repeat_day  INTEGER,                    -- monthly: the day it was set for (31 stays 31 after a short month)
     list_id     INTEGER,                    -- one of the owner's lists; NULL = none
-    someday     INTEGER NOT NULL DEFAULT 0  -- no time on purpose ("когда-нибудь"), not just unsorted
+    someday     INTEGER NOT NULL DEFAULT 0, -- no time on purpose ("когда-нибудь"), not just unsorted
+    planned_on  TEXT,                       -- a local date picked for it ("в мой день"), no time
+    important   INTEGER NOT NULL DEFAULT 0, -- the star
+    notes       TEXT    NOT NULL DEFAULT '',
+    checklist   TEXT    NOT NULL DEFAULT '[]' -- JSON: [{"text": ..., "done": bool}]
 );
 CREATE INDEX IF NOT EXISTS tasks_due ON tasks (status, next_at);
 CREATE INDEX IF NOT EXISTS tasks_assignee ON tasks (assignee_id, status);
@@ -93,7 +98,14 @@ MIGRATIONS = [
     ("tasks", "repeat_day", "INTEGER"),
     ("tasks", "list_id", "INTEGER"),
     ("tasks", "someday", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "planned_on", "TEXT"),
+    ("tasks", "important", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "notes", "TEXT NOT NULL DEFAULT ''"),
+    ("tasks", "checklist", "TEXT NOT NULL DEFAULT '[]'"),
 ]
+MAX_NOTES = 4000
+MAX_CHECKLIST = 50
+MAX_ITEM = 200
 # Everyone starts with these; more can be added from the bot or the app.
 DEFAULT_LISTS = ("Работа", "Дом", "Покупки", "Личное")
 MAX_LISTS = 30
@@ -129,6 +141,17 @@ class Task:
     repeat_day: int | None = None
     list_id: int | None = None
     someday: int = 0
+    planned_on: str | None = None
+    important: int = 0
+    notes: str = ""
+    checklist: str = "[]"
+
+    def items(self) -> list[dict]:
+        try:
+            items = json.loads(self.checklist)
+        except ValueError:
+            return []
+        return items if isinstance(items, list) else []
 
 
 class Store:
@@ -136,6 +159,8 @@ class Store:
         # Autocommit: every statement here is a whole change on its own.
         self.db = sqlite3.connect(path, isolation_level=None)
         self.db.row_factory = sqlite3.Row
+        # SQLite's LIKE ignores case for Latin only: search compares casefolded text.
+        self.db.create_function("fold", 1, lambda v: v.casefold() if isinstance(v, str) else v, deterministic=True)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
         for table, column, definition in MIGRATIONS:
@@ -149,12 +174,12 @@ class Store:
 
     def add(
         self, owner_id: int, assignee_id: int, text: str, due_at: int | None, now: int, repeat: str | None = None,
-        list_id: int | None = None, someday: bool = False,
+        list_id: int | None = None, someday: bool = False, important: bool = False,
     ) -> Task:
         cur = self.db.execute(
-            """INSERT INTO tasks (owner_id, assignee_id, text, due_at, next_at, created_at, repeat, list_id, someday)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (owner_id, assignee_id, text, due_at, due_at, now, repeat, list_id, int(someday and due_at is None)),
+            """INSERT INTO tasks (owner_id, assignee_id, text, due_at, next_at, created_at, repeat, list_id, someday, important)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (owner_id, assignee_id, text, due_at, due_at, now, repeat, list_id, int(someday and due_at is None), int(important)),
         )
         return self._task(self.db.execute("SELECT * FROM tasks WHERE id = ?", (cur.lastrowid,)).fetchone())
 
@@ -269,15 +294,20 @@ class Store:
         self.db.execute("BEGIN")
         try:
             cur = self.db.execute(
-                """INSERT INTO tasks (owner_id, assignee_id, text, due_at, nags, status, created_at, done_at, list_id)
-                   SELECT owner_id, assignee_id, text, due_at, nags, ?, created_at, ?, list_id FROM tasks
+                """INSERT INTO tasks (owner_id, assignee_id, text, due_at, nags, status, created_at, done_at, list_id,
+                                      important, notes, checklist)
+                   SELECT owner_id, assignee_id, text, due_at, nags, ?, created_at, ?, list_id,
+                          important, notes, checklist FROM tasks
                    WHERE id = ? AND status = ? AND repeat IS NOT NULL""",
                 (DONE, now, task_id, OPEN),
             )
             if cur.rowcount:
+                # The next time starts with the checklist unticked.
+                items = [{**i, "done": False} for i in Task(**dict(self.db.execute(
+                    "SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())).items()]
                 self.db.execute(
-                    "UPDATE tasks SET due_at = ?, next_at = ?, nags = 0, repeat_day = ? WHERE id = ?",
-                    (next_due, next_due, repeat_day, task_id),
+                    "UPDATE tasks SET due_at = ?, next_at = ?, nags = 0, repeat_day = ?, checklist = ? WHERE id = ?",
+                    (next_due, next_due, repeat_day, json.dumps(items, ensure_ascii=False), task_id),
                 )
             self.db.execute("COMMIT")
         except BaseException:
@@ -304,6 +334,28 @@ class Store:
     def set_list(self, task_id: int, list_id: int | None) -> bool:
         cur = self.db.execute("UPDATE tasks SET list_id = ? WHERE id = ? AND status = ?", (list_id, task_id, OPEN))
         return cur.rowcount > 0
+
+    def set_fields(self, task_id: int, **fields: object) -> bool:
+        """planned_on, important, notes, checklist: plain values, no side effects."""
+        allowed = {"planned_on", "important", "notes", "checklist"}
+        assert fields and set(fields) <= allowed
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        cur = self.db.execute(
+            f"UPDATE tasks SET {sets} WHERE id = ? AND status = ?", (*fields.values(), task_id, OPEN)
+        )
+        return cur.rowcount > 0
+
+    def search(self, user_id: int, query: str, limit: int = 50) -> list[Task]:
+        """Mine or asked by me, open or done, by text, notes or checklist."""
+        like = "%" + query.casefold().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        rows = self.db.execute(
+            """SELECT * FROM tasks WHERE (assignee_id = ? OR owner_id = ?) AND status != ?
+                   AND (fold(text) LIKE ? ESCAPE '\\' OR fold(notes) LIKE ? ESCAPE '\\'
+                        OR fold(checklist) LIKE ? ESCAPE '\\')
+               ORDER BY status = ? DESC, COALESCE(done_at, created_at) DESC LIMIT ?""",
+            (user_id, user_id, CANCELLED, like, like, like, OPEN, limit),
+        )
+        return [self._task(r) for r in rows]
 
     def set_someday(self, task_id: int, someday: bool) -> bool:
         """Only a task without a time can be "когда-нибудь"."""

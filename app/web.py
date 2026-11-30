@@ -15,6 +15,7 @@ send that without CORS, which this server doesn't allow, so the cookie can't
 be ridden by someone else's form (on top of SameSite=Lax).
 """
 
+import datetime
 import hashlib
 import hmac
 import json
@@ -28,7 +29,7 @@ from aiohttp import web
 
 from app.actions import LimitReached, assignee_id, close_task, created, list_id, read_message
 from app.config import Settings
-from app.db import CANCELLED, DONE, OPEN, REPEATS, Store, Task
+from app.db import CANCELLED, DONE, MAX_CHECKLIST, MAX_ITEM, MAX_NOTES, OPEN, REPEATS, Store, Task
 from app.parse import MAX_TEXT_CHARS, ParseError, Parser
 from app.push import Push, endpoint_ok, keys_ok
 from app.telegram import Telegram
@@ -72,7 +73,8 @@ def check_init_data(init_data: str, bot_token: str, allowed: dict[int, str], now
 def task_json(task: Task, list_names: dict[int, str] | None = None) -> dict:
     return {
         "list_id": task.list_id, "list_name": (list_names or {}).get(task.list_id) if task.list_id else None,
-        "someday": bool(task.someday),
+        "someday": bool(task.someday), "planned_on": task.planned_on, "important": bool(task.important),
+        "notes": task.notes, "checklist": task.items(),
         "id": task.id, "text": task.text, "due_at": task.due_at, "status": task.status,
         "nags": task.nags, "created_at": task.created_at, "done_at": task.done_at,
         "repeat": task.repeat, "owner_id": task.owner_id, "assignee_id": task.assignee_id,
@@ -193,6 +195,29 @@ def build_app(
 
     # --- tasks ------------------------------------------------------------
 
+    def valid_day(value: object) -> bool:
+        """A local date "YYYY-MM-DD" within a year from today."""
+        if not isinstance(value, str):
+            return False
+        try:
+            day = datetime.date.fromisoformat(value)
+        except ValueError:
+            return False
+        today = datetime.datetime.fromtimestamp(now(), settings.tz).date()
+        return abs((day - today).days) <= 366
+
+    def clean_checklist(value: object) -> list[dict] | None:
+        if not isinstance(value, list) or len(value) > MAX_CHECKLIST:
+            return None
+        items = []
+        for item in value:
+            if not isinstance(item, dict) or not isinstance(item.get("text"), str) or not isinstance(item.get("done", False), bool):
+                return None
+            text = " ".join(item["text"].split())[:MAX_ITEM]
+            if text:
+                items.append({"text": text, "done": item.get("done", False)})
+        return items
+
     def valid_repeat(value: object) -> bool:
         return value is None or value in REPEATS
 
@@ -218,7 +243,10 @@ def build_app(
     async def list_tasks(request: web.Request) -> web.Response:
         """Open: mine and the ones I asked others for; done: either."""
         user_id = request[USER]
-        if request.query.get("status") == DONE:
+        query = request.query.get("q", "").strip()
+        if query:
+            tasks = store.search(user_id, query[:100])
+        elif request.query.get("status") == DONE:
             tasks = store.done_for(user_id)
         else:
             tasks = store.open_for(user_id) + store.open_asked_by(user_id)
@@ -235,7 +263,7 @@ def build_app(
         repeat, for_whom = data.get("repeat"), data.get("assignee_id", user_id)
         if not valid_repeat(repeat) or not valid_person(for_whom):
             return error(400, "Непонятно, кому или как повторять")
-        in_list, someday = data.get("list_id"), data.get("someday") is True
+        in_list, someday, important = data.get("list_id"), data.get("someday") is True, data.get("important") is True
         if in_list is not None and not store.list_of(user_id, in_list):
             return error(400, "Нет такого списка")
         if "due_at" in data:
@@ -255,7 +283,10 @@ def build_app(
             text, due_at, repeat = result.text, result.due_at, result.repeat
             for_whom = assignee_id(settings, user_id, result.assignee)
             in_list, someday = list_id(store, user_id, result.list_name), result.someday
-        task = store.add(user_id, for_whom, text, due_at, now(), repeat if due_at is not None else None, in_list, someday)
+            important = important or result.important
+        task = store.add(
+            user_id, for_whom, text, due_at, now(), repeat if due_at is not None else None, in_list, someday, important,
+        )
         await created(tg, settings, task, now())
         return web.json_response({"task": tj(task)}, status=201)
 
@@ -282,6 +313,24 @@ def build_app(
         someday = data.get("someday", bool(task.someday))
         if not isinstance(someday, bool):
             return error(400, "Непонятно, когда-нибудь или нет")
+        plain: dict[str, object] = {}
+        if "important" in data:
+            if not isinstance(data["important"], bool):
+                return error(400, "Непонятно, важно или нет")
+            plain["important"] = int(data["important"])
+        if "planned_on" in data:
+            if data["planned_on"] is not None and not valid_day(data["planned_on"]):
+                return error(400, "Непонятный день")
+            plain["planned_on"] = data["planned_on"]
+        if "notes" in data:
+            if not isinstance(data["notes"], str) or len(data["notes"]) > MAX_NOTES:
+                return error(400, "Заметка слишком длинная")
+            plain["notes"] = data["notes"].strip()
+        if "checklist" in data:
+            items = clean_checklist(data["checklist"])
+            if items is None:
+                return error(400, "Странный чек-лист")
+            plain["checklist"] = json.dumps(items, ensure_ascii=False)
 
         if text != task.text:
             store.set_text(task.id, text)
@@ -291,6 +340,8 @@ def build_app(
         repeat = repeat if due_at is not None else None
         if repeat != task.repeat:
             store.set_repeat(task.id, repeat)
+        if plain:
+            store.set_fields(task.id, **plain)
         if in_list != task.list_id:
             store.set_list(task.id, in_list)
         if due_at is None and someday != bool(task.someday):

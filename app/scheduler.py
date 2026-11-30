@@ -139,10 +139,11 @@ class Scheduler:
         for user_id in s.allowed:
             if self.store.digest_sent(user_id, day):
                 continue
-            text = views.digest(self.store.open_for(user_id), s.tz, now, day_end)
-            if text:
+            found = views.digest(self.store.open_for(user_id), s.tz, now, day_end, day, s.web_url)
+            if found:
+                text, buttons = found
                 try:
-                    await self.tg.send(user_id, text)
+                    await self.tg.send(user_id, text, buttons)
                 except TelegramError as e:
                     # Not marked: the next tick tries again (within the window).
                     log.warning("Digest for %s not sent: %s", user_id, e)

@@ -48,6 +48,20 @@ export function quickPicks(now: number): { label: string; ts: number }[] {
   return picks;
 }
 
+/** The local date as "YYYY-MM-DD", like the server's planned_on. */
+export function dayKey(ts: number): string {
+  const d = date(ts);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+/** "пн, 1 дек" for the week view. */
+export function dayTitle(ts: number, now: number): string {
+  const days = dayDiff(ts, now);
+  const d = date(ts);
+  const name = `${WEEKDAYS[d.getDay()]}, ${d.getDate()} ${MONTHS[d.getMonth()]}`;
+  return days === 0 ? `Сегодня, ${name}` : days === 1 ? `Завтра, ${name}` : name;
+}
+
 /** For <input type="datetime-local">. */
 export function toInput(ts: number): string {
   const d = date(ts);

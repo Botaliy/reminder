@@ -499,3 +499,78 @@ h2.alert {
   max-height: 88dvh;
   overflow-y: auto;
 }
+
+.search {
+  width: 100%;
+  font: inherit;
+  font-size: 16px;
+  color: var(--text);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: 9px 12px;
+  margin-bottom: 12px;
+  outline: none;
+}
+.search:focus {
+  border-color: var(--accent);
+}
+.tabs button {
+  font-size: 14px;
+}
+.day-empty {
+  margin: 0 4px 6px;
+}
+.star {
+  font-size: 14px;
+}
+.checklist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.checklist li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+}
+.checklist label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+}
+.checklist input[type="checkbox"] {
+  width: 20px;
+  height: 20px;
+  accent-color: var(--accent);
+}
+.checklist .done {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+.item-input {
+  font: inherit;
+  font-size: 16px;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 12px;
+  outline: none;
+}
+
+.tabs button {
+  white-space: nowrap;
+  padding-left: 2px;
+  padding-right: 2px;
+}
+.tabs .count {
+  margin-left: 4px;
+  min-width: 18px;
+  padding: 0 5px;
+  line-height: 18px;
+  font-size: 11px;
+}

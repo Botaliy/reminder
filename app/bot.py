@@ -187,7 +187,7 @@ class Bot:
         for_whom = assignee_id(self.settings, user_id, result.assignee)
         task = self.store.add(
             user_id, for_whom, result.text, result.due_at, now, result.repeat,
-            list_id(self.store, user_id, result.list_name), result.someday,
+            list_id(self.store, user_id, result.list_name), result.someday, result.important,
         )
         await created(self.tg, self.settings, task, now)
         if task.due_at is None and not task.someday:

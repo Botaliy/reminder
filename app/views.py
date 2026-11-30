@@ -43,6 +43,15 @@ def login_buttons(code: str) -> Buttons:
     return [[("✅ Войти", f"login:{code}"), ("Отмена", f"nologin:{code}")]]
 
 
+def _star(task: Task) -> str:
+    return "⭐ " if task.important else ""
+
+
+def _progress(task: Task) -> str:
+    items = task.items()
+    return f" <i>☑ {sum(1 for i in items if i.get('done'))}/{len(items)}</i>" if items else ""
+
+
 def _tag(list_name: str | None) -> str:
     return f" <i>· {esc(list_name)}</i>" if list_name else ""
 
@@ -54,7 +63,7 @@ def _repeat(task: Task) -> str:
 def reminder(task: Task, names: dict[int, str]) -> tuple[str, Buttons]:
     again = " <i>(ещё раз)</i>" if task.nags else ""
     asker = f"\n<i>Просит {esc(names.get(task.owner_id, '?'))}</i>" if task.owner_id != task.assignee_id else ""
-    return f"⏰ {esc(task.text)}{again}{asker}", [
+    return f"⏰ {_star(task)}{esc(task.text)}{_progress(task)}{again}{asker}", [
         [("✅ Готово", f"done:{task.id}")],
         [("+15 мин", f"snz:{task.id}:15"), ("+1 час", f"snz:{task.id}:60"), ("Завтра", f"tmr:{task.id}")],
         [("🕐 Другое время", f"edit:{task.id}"), ("🗑 Удалить", f"del:{task.id}")],
@@ -158,7 +167,7 @@ def task_list(
                 if task.owner_id != task.assignee_id and task not in asked else ""
             )
             tag = _tag(list_names.get(task.list_id)) if task.list_id else ""
-            lines.append(f"{n}. {esc(task.text)}{whom}{asker}{when}{_repeat(task)}{tag}")
+            lines.append(f"{n}. {_star(task)}{esc(task.text)}{_progress(task)}{whom}{asker}{when}{_repeat(task)}{tag}")
             # ":l": pressed in the list, which then redraws itself.
             buttons.append([(f"✅ {n}", f"done:{task.id}:l"), (f"🕐 {n}", f"edit:{task.id}"), (f"🗑 {n}", f"del:{task.id}:l")])
     total = len(tasks) + len(asked)
@@ -212,17 +221,27 @@ REVIEW_STOPPED = "Разбор отложен. Продолжить — /review"
 NOTHING_TO_REVIEW = "Разбирать нечего: входящие пусты, просроченного нет 👌"
 
 
-def digest(tasks: list[Task], tz: ZoneInfo, now: int, day_end: int) -> str | None:
-    """The morning list: what's due today (and still hanging from before), and
-    how many have no time. None when there's nothing to say."""
-    today = [t for t in tasks if t.due_at is not None and t.due_at < day_end]
-    untimed = sum(1 for t in tasks if t.due_at is None)
-    if not today and not untimed:
+def digest(
+    tasks: list[Task], tz: ZoneInfo, now: int, day_end: int, today: str, web_url: str = "",
+) -> tuple[str, Buttons] | None:
+    """The morning list: what's due today (and still hanging from before), what
+    was planned for today, and how many wait in the inbox; with buttons to sort
+    the inbox and open the app. None when there's nothing to say."""
+    timed = [t for t in tasks if t.due_at is not None and t.due_at < day_end]
+    planned = [t for t in tasks if t.due_at is None and t.planned_on and t.planned_on <= today]
+    inbox = sum(1 for t in tasks if t.due_at is None and not t.someday and not t.planned_on)
+    if not timed and not planned and not inbox:
         return None
     lines = ["☀️ <b>На сегодня</b>"]
-    for task in today:
+    for task in sorted(timed, key=lambda t: (not t.important, t.due_at)):
         when = show(task.due_at, tz, now) if task.due_at >= now else "уже пора"  # type: ignore[operator]
-        lines.append(f"• {esc(task.text)} — <i>{when.removeprefix('сегодня в ')}</i>{_repeat(task)}")
-    if untimed:
-        lines.append(f"\nБез времени: {untimed}. /list — все задачи")
-    return "\n".join(lines)
+        lines.append(f"• {_star(task)}{esc(task.text)} — <i>{when.removeprefix('сегодня в ')}</i>{_repeat(task)}")
+    for task in sorted(planned, key=lambda t: not t.important):
+        lines.append(f"• {_star(task)}{esc(task.text)}{_progress(task)}")
+    buttons: Buttons = []
+    if inbox:
+        lines.append(f"\n📥 Во входящих: {inbox}")
+        buttons.append([("🗂 Разобрать входящие", "rv:0:start")])
+    if web_url:
+        buttons.append([("📋 Открыть задачи", f"webapp:{web_url}")])
+    return "\n".join(lines), buttons

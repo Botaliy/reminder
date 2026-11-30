@@ -9,7 +9,7 @@ import aiohttp
 
 log = logging.getLogger("reminders.telegram")
 
-# Rows of (label, callback data).
+# Rows of (label, callback data); data "webapp:<url>" opens a Mini App instead.
 Buttons = list[list[tuple[str, str]]]
 
 
@@ -26,7 +26,12 @@ def esc(text: str) -> str:
 def keyboard(buttons: Buttons | None) -> dict | None:
     if not buttons:
         return None
-    return {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in buttons]}
+    def button(text: str, data: str) -> dict:
+        if data.startswith("webapp:"):
+            return {"text": text, "web_app": {"url": data.removeprefix("webapp:")}}
+        return {"text": text, "callback_data": data}
+
+    return {"inline_keyboard": [[button(t, d) for t, d in row] for row in buttons]}
 
 
 class Telegram:

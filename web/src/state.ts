@@ -1,5 +1,6 @@
 import { computed, signal } from "@preact/signals";
-import { api, ApiError, type List, type Me, type Repeat, type Task } from "./api";
+import { api, ApiError, type ChecklistItem, type List, type Me, type Repeat, type Task } from "./api";
+import { atHour, dayKey } from "./format";
 import { haptic } from "./telegram";
 
 const SNAPSHOT_KEY = "reminders:tasks";
@@ -9,7 +10,11 @@ const ME_KEY = "reminders:me";
 export const me = signal<Me | null | undefined>(undefined);
 export const openTasks = signal<Task[]>(loadSnapshot());
 export const doneTasks = signal<Task[]>([]);
-export const tab = signal<"open" | "done">("open");
+export type Tab = "day" | "open" | "week" | "done";
+export const tab = signal<Tab>("day");
+/** Text in the search box; non-empty shows search results instead of the tab. */
+export const query = signal("");
+export const found = signal<Task[]>([]);
 export const editing = signal<{ task: Task; askWhen: boolean } | null>(null);
 export const offline = signal(false);
 export const now = signal(nowSeconds());
@@ -39,6 +44,32 @@ function setOpen(tasks: Task[]): void {
   localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(sorted));
 }
 
+const byStar = (a: Task, b: Task) => Number(b.important) - Number(a.important);
+
+/** Mine, for today: due today or overdue, or planned for today (or a day before, still open). */
+export const myDay = computed(() => {
+  const today = dayKey(now.value);
+  const end = atHour(now.value, 0, 1);
+  return openTasks.value
+    .filter((t) => t.assignee_id === me.value?.id)
+    .filter((t) => (t.due_at !== null && t.due_at < end) || (t.planned_on !== null && t.planned_on <= today))
+    .sort((a, b) => byStar(a, b) || (a.due_at ?? Infinity) - (b.due_at ?? Infinity));
+});
+
+/** The next 7 days: what's due or planned on each. */
+export const week = computed(() => {
+  const days = Array.from({ length: 7 }, (_, i) => atHour(now.value, 12, i));
+  return days.map((noon) => {
+    const key = dayKey(noon);
+    const tasks = openTasks.value.filter(
+      (t) =>
+        t.assignee_id === me.value?.id &&
+        ((t.due_at !== null && dayKey(t.due_at) === key) || (t.due_at === null && t.planned_on === key)),
+    );
+    return { noon, tasks: tasks.sort(byStar) };
+  });
+});
+
 export const groups = computed(() => {
   const t = now.value;
   const day = (ts: number) => {
@@ -66,6 +97,7 @@ export const groups = computed(() => {
     else if (day(task.due_at) - today <= 86_400_000 * 1.5) result[2].tasks.push(task);
     else result[3].tasks.push(task);
   }
+  for (const g of result) g.tasks.sort(byStar);
   return result.filter((g) => g.tasks.length > 0);
 });
 
@@ -154,7 +186,30 @@ export type Changes = {
   assignee_id?: number;
   list_id?: number | null;
   someday?: boolean;
+  planned_on?: string | null;
+  important?: boolean;
+  notes?: string;
+  checklist?: ChecklistItem[];
 };
+
+let searchTimer: number | undefined;
+
+/** Search as you type, on the server (open and done, text, notes, checklists). */
+export function search(text: string): void {
+  query.value = text;
+  clearTimeout(searchTimer);
+  if (!text.trim()) {
+    found.value = [];
+    return;
+  }
+  searchTimer = window.setTimeout(async () => {
+    try {
+      found.value = (await api<{ tasks: Task[] }>("GET", `tasks?q=${encodeURIComponent(text.trim())}`)).tasks;
+    } catch (error) {
+      failed(error);
+    }
+  }, 300);
+}
 
 export async function addList(name: string): Promise<List | null> {
   try {
@@ -172,6 +227,7 @@ export async function saveTask(task: Task, changes: Changes): Promise<boolean> {
   try {
     const { task: saved } = await api<{ task: Task }>("PATCH", `tasks/${task.id}`, changes);
     setOpen(openTasks.value.map((t) => (t.id === saved.id ? saved : t)));
+    found.value = found.value.map((t) => (t.id === saved.id ? saved : t));
     return true;
   } catch (error) {
     failed(error);
@@ -209,7 +265,7 @@ export async function reopenTask(task: Task): Promise<void> {
   }
 }
 
-export async function showTab(which: "open" | "done", quiet = false): Promise<void> {
+export async function showTab(which: Tab, quiet = false): Promise<void> {
   tab.value = which;
   await refresh(quiet);
 }
