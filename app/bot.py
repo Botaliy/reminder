@@ -133,7 +133,8 @@ class Bot:
             command = command.split("@")[0].lower()
             if command == "/start" and arg.startswith("login_"):
                 # The web app's "Войти через Telegram" opens the bot like this.
-                await self.tg.send(user_id, views.LOGIN_QUESTION, views.login_buttons(arg.removeprefix("login_")))
+                code = arg.removeprefix("login_")
+                await self.tg.send(user_id, views.login_question(code), views.login_buttons(code))
             elif command == "/list":
                 await self.send_list(user_id)
             elif command == "/review":

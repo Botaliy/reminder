@@ -1,7 +1,7 @@
 // The app shell offline: the page and its assets come from the cache when
 // there's no network. The API is never cached here: the page keeps its own
 // last copy of the tasks and says it's offline.
-const CACHE = "reminders-v2";
+const CACHE = "reminders-v3";
 
 self.addEventListener("install", () => self.skipWaiting());
 
@@ -87,12 +87,26 @@ self.addEventListener("notificationclick", (event) => {
       body: JSON.stringify(body),
     });
 
+  // A button that didn't work (no network, logged out) mustn't just do nothing.
+  const orSayFailed = (request) =>
+    request
+      .then((response) => {
+        if (!response.ok) throw new Error(String(response.status));
+      })
+      .catch(() =>
+        self.registration.showNotification("Не получилось", {
+          body: "Открой приложение и отметь задачу там.",
+          icon: "./icon-192.png",
+          tag: `failed-${taskId}`,
+        }),
+      );
+
   if (taskId && event.action === "done") {
-    event.waitUntil(post("done", {}));
+    event.waitUntil(orSayFailed(post("done", {})));
     return;
   }
   if (taskId && event.action === "snooze") {
-    event.waitUntil(post("snooze", { minutes: 15 }));
+    event.waitUntil(orSayFailed(post("snooze", { minutes: 15 })));
     return;
   }
   // A tap on the notification itself: the app, in an open window if there is one.

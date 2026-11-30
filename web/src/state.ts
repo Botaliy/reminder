@@ -168,16 +168,27 @@ export async function refresh(quiet = false): Promise<void> {
 /** Free text, read by the AI on the server. True if it became a task. */
 export async function addTask(text: string): Promise<boolean> {
   try {
-    const response = await api<{ task?: Task; note?: string; command?: { answer: string; token: string | null } }>(
-      "POST", "tasks", { text },
-    );
+    const response = await api<{
+      task?: Task;
+      more?: Task[];
+      note?: string;
+      command?: { answer: string; token: string | null };
+    }>("POST", "tasks", { text });
     if (response.command) {
       // "перенеси всё рабочее на понедельник": an answer, maybe a plan to confirm.
       commandAnswer.value = response.command;
       return true;
     }
     const { task, note } = response as { task: Task; note?: string };
-    setOpen([...openTasks.value, task]);
+    const more = response.more ?? [];
+    setOpen([...openTasks.value, task, ...more]);
+    if (more.length > 0) {
+      // "молоко, в 6 позвонить маме": several at once.
+      haptic("success");
+      showToast(`Добавлено задач: ${1 + more.length}`);
+      if (task.due_at === null && !task.someday) editing.value = { task, askWhen: true };
+      return true;
+    }
     haptic("success");
     // How the AI read it, so a wrong time is noticed right away.
     const where = task.list_name ? ` · ${task.list_name}` : "";
@@ -205,6 +216,7 @@ export type Changes = {
   important?: boolean;
   notes?: string;
   checklist?: ChecklistItem[];
+  repeat_every?: number;
 };
 
 let searchTimer: number | undefined;
@@ -228,6 +240,7 @@ export function search(text: string): void {
 
 export const managingLists = signal(false);
 export const showingCalendar = signal(false);
+export const showingSettings = signal(false);
 /** The AI's answer to a command, with a token when there's a plan to confirm. */
 export const commandAnswer = signal<{ answer: string; token: string | null } | null>(null);
 

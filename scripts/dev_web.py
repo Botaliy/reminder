@@ -27,7 +27,7 @@ class FakeParser:
     def __init__(self, settings: Settings):
         self.settings = settings
 
-    async def parse(self, message, tz, now, task_for_when=None):
+    async def parse(self, message, tz, now, task_for_when=None, **kwargs):
         text = re.sub(r"\b(завтра|через час|в \d+)\b", "", message).strip() or message
         due = None
         if "завтра" in message:

@@ -20,20 +20,46 @@ export type Task = {
   important: boolean;
   notes: string;
   checklist: ChecklistItem[];
+  /** "каждые 2 недели": 2. */
+  repeat_every: number;
+  /** A done time of a repeating task: it can't be brought back on its own. */
+  is_copy: boolean;
 };
 
 export type ChecklistItem = { text: string; done: boolean };
 
 export type List = { id: number; name: string; owner_id: number; members: number[] };
 
-export type Repeat = "daily" | "weekdays" | "weekly" | "monthly";
+export type Repeat = "daily" | "weekdays" | "weekly" | "monthly" | "yearly";
 
 export const REPEAT_LABELS: Record<Repeat, string> = {
   daily: "Каждый день",
   weekdays: "По будням",
   weekly: "Каждую неделю",
   monthly: "Каждый месяц",
+  yearly: "Каждый год",
 };
+
+const UNITS: Partial<Record<Repeat, [string, string, string]>> = {
+  daily: ["день", "дня", "дней"],
+  weekly: ["неделю", "недели", "недель"],
+  monthly: ["месяц", "месяца", "месяцев"],
+  yearly: ["год", "года", "лет"],
+};
+
+/** "каждую неделю", "каждые 2 недели" — like the bot's repeat_label. */
+export function repeatLabel(repeat: Repeat, every = 1): string {
+  const units = UNITS[repeat];
+  if (every <= 1 || !units) return REPEAT_LABELS[repeat].toLowerCase();
+  const [one, few, many] = units;
+  const n10 = every % 10;
+  const n100 = every % 100;
+  if (n10 === 1 && n100 !== 11) return `${repeat === "weekly" ? "каждую" : "каждый"} ${every} ${one}`;
+  return `каждые ${every} ${n10 >= 2 && n10 <= 4 && (n100 < 12 || n100 > 14) ? few : many}`;
+}
+
+export type Channel = "both" | "telegram" | "push";
+export type Prefs = { quiet_start: number; quiet_end: number; digest_hour: number; review_hour: number; channel: Channel };
 
 export type Me = {
   id: number;

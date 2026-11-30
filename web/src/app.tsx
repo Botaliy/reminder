@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from "preact/hooks";
-import { api, ApiError, type ChecklistItem, REPEAT_LABELS, type Repeat, type Task } from "./api";
-import { dayKey, dayTitle, fromInput, quickPicks, showDue, toInput } from "./format";
+import type { ComponentChildren } from "preact";
+import { useEffect, useState } from "preact/hooks";
+import { api, ApiError, type Channel, type ChecklistItem, type Prefs, REPEAT_LABELS, type Repeat, repeatLabel, type Task } from "./api";
+import { clock, dayKey, dayTitle, fromInput, quickPicks, showDue, toInput } from "./format";
+import { Icon, type IconName } from "./icons";
 import { disablePush, enablePush, pushState, type PushState } from "./push";
 import {
-  addList, addTask, type Changes, closeTask, commandAnswer, doneTasks, runPlan, showingCalendar, editing, found, groups, listFilter, logout, managingLists, me,
+  addList, addTask, type Changes, closeTask, commandAnswer, doneTasks, runPlan, showingCalendar, showingSettings, editing, found, groups, listFilter, logout, managingLists, me,
   myDay, now, shareList,
   offline, openTasks, query, reopenTask, search, type Tab, week,
   saveTask, showTab, showToast, start, tab, toast,
@@ -17,6 +19,9 @@ export function App() {
 }
 
 // --- login -----------------------------------------------------------------
+
+/** The last 4 characters of the login code, as the bot shows them. */
+const loginCode = (code: string) => code.slice(-4).toUpperCase();
 
 function Login() {
   const [link, setLink] = useState<{ code: string; url: string } | null>(null);
@@ -62,7 +67,7 @@ function Login() {
     <div class="login">
       <img class="login-icon" src="./icon.svg" alt="" width={88} height={88} />
       <h1>Напоминания</h1>
-      <p class="muted">Записать, не забыть, получить напоминание вовремя.</p>
+      <p class="login-lead">Записать, не забыть, получить напоминание вовремя.</p>
       {tgInitData() ? (
         <p class="problem">
           {initDataStale()
@@ -78,13 +83,23 @@ function Login() {
             rel="noopener"
             onClick={() => setWaiting(true)}
           >
+            <Icon name="plane" />
             Войти через Telegram
           </a>
-          <p class="muted small">
-            {waiting
-              ? "Жду подтверждения в Telegram — нажми там «✅ Войти» и возвращайся сюда."
-              : "Откроется бот и спросит, ты ли это."}
+          <p class={`login-hint ${waiting ? "waiting" : ""}`}>
+            {waiting && <span class="spinner" />}
+            <span>
+              {waiting
+                ? "Жду подтверждения в Telegram — проверь, что код в боте такой же, нажми «✅ Войти» и возвращайся сюда."
+                : "Откроется бот и спросит, ты ли это."}
+            </span>
           </p>
+          {/* The bot shows the same: a login link sent by someone else won't match. */}
+          {link && (
+            <p class="muted small">
+              Код входа: <span class="login-code">{loginCode(link.code)}</span>
+            </p>
+          )}
         </>
       )}
       {problem && <p class="problem">{problem}</p>}
@@ -106,54 +121,78 @@ function Main() {
     };
   }, []);
 
+  const inTelegram = Boolean(tgInitData());
+  const today = new Date(now.value * 1000).toLocaleDateString("ru-RU", { weekday: "long", day: "numeric", month: "long" });
+  const tabs: [Tab, string, number][] = [
+    ["day", "Мой день", myDay.value.length],
+    ["open", "Все", openTasks.value.length],
+    ["week", "Неделя", 0],
+    ["done", "Сделано", 0],
+  ];
+
   return (
-    <div class="app">
-      <header class={`top ${tgInitData() ? "in-telegram" : ""}`}>
-        {/* Telegram shows the app's name itself. */}
-        {!tgInitData() && <h1>Напоминания</h1>}
-        {!tgInitData() && me.value?.id !== 0 && (
-          <div class="top-actions">
-            <PushToggle />
-            <button class="bell" onClick={() => (showingCalendar.value = true)} title="Задачи в календаре" aria-label="Задачи в календаре">
-              📅
-            </button>
-            <button class="link muted" onClick={() => confirm("Выйти из приложения на этом устройстве?") && logout()}>
-              Выйти
-            </button>
+    <div class={`app ${inTelegram ? "in-telegram" : ""}`}>
+      {/* Telegram shows the app's name itself. */}
+      {!inTelegram && (
+        <header class="top">
+          <div class="top-title">
+            <span class="top-date">{today}</span>
+            <h1>Напоминания</h1>
           </div>
-        )}
-      </header>
-      {offline.value && <div class="offline">Нет связи — показываю, что было в прошлый раз</div>}
-      <input
-        class="search"
-        type="search"
-        placeholder="🔍 Поиск по задачам и заметкам"
-        value={query.value}
-        onInput={(e) => search(e.currentTarget.value)}
-      />
+          {me.value?.id !== 0 && (
+            <div class="top-actions">
+              <PushToggle />
+              <button class="icon-button" onClick={() => (showingCalendar.value = true)} title="Задачи в календаре" aria-label="Задачи в календаре">
+                <Icon name="calendar" />
+              </button>
+              <button class="icon-button" onClick={() => (showingSettings.value = true)} title="Мои настройки" aria-label="Мои настройки">
+                <Icon name="sliders" />
+              </button>
+              <button
+                class="icon-button"
+                onClick={() => confirm("Выйти из приложения на этом устройстве?") && logout()}
+                title="Выйти"
+                aria-label="Выйти"
+              >
+                <Icon name="logout" />
+              </button>
+            </div>
+          )}
+        </header>
+      )}
+      {offline.value && (
+        <div class="offline" role="status">
+          <Icon name="cloudOff" />
+          Нет связи — показываю, что было в прошлый раз
+        </div>
+      )}
+      <label class="search">
+        <Icon name="search" />
+        <input
+          type="search"
+          placeholder="Поиск по задачам и заметкам"
+          aria-label="Поиск по задачам и заметкам"
+          value={query.value}
+          onInput={(e) => search(e.currentTarget.value)}
+        />
+      </label>
       {query.value.trim() ? (
         <main>
           <SearchResults />
         </main>
       ) : (
         <>
-          <nav class="tabs">
-            {(
-              [
-                ["day", "Мой день", myDay.value.length],
-                ["open", "Все", openTasks.value.length],
-                ["week", "Неделя", 0],
-                ["done", "Сделано", 0],
-              ] as [Tab, string, number][]
-            ).map(([key, label, count]) => (
-              <button key={key} class={tab.value === key ? "active" : ""} onClick={() => showTab(key)}>
+          {/* data-tab moves the thumb under the active tab. */}
+          <nav class="tabs" data-tab={tab.value}>
+            {tabs.map(([key, label, count]) => (
+              <button key={key} class={tab.value === key ? "active" : ""} aria-current={tab.value === key ? "page" : undefined} onClick={() => showTab(key)}>
                 {label}
                 {count > 0 && <span class="count">{count}</span>}
               </button>
             ))}
           </nav>
           {tab.value === "open" && <ListFilter />}
-          <main>
+          <main key={tab.value}>
             {tab.value === "day" && <MyDay />}
             {tab.value === "open" && <OpenList />}
             {tab.value === "week" && <Week />}
@@ -165,12 +204,13 @@ function Main() {
       {managingLists.value && <ListsSheet />}
       {commandAnswer.value && <CommandSheet />}
       {showingCalendar.value && <CalendarSheet />}
+      {showingSettings.value && <SettingsSheet />}
       {editing.value && <EditSheet key={editing.value.task.id} task={editing.value.task} askWhen={editing.value.askWhen} />}
       {toast.value && (
-        <div class="toast" role="status">
+        <div class={`toast ${toast.value.undo ? "with-action" : ""}`} role="status">
           <span>{toast.value.text}</span>
           {toast.value.undo && (
-            <button class="link" onClick={toast.value.undo}>
+            <button class="toast-action" onClick={toast.value.undo}>
               Отменить
             </button>
           )}
@@ -179,6 +219,55 @@ function Main() {
     </div>
   );
 }
+
+/** A bottom sheet on a phone, a dialog on a wide screen. */
+function Sheet(props: { title: string; icon?: IconName; onClose: () => void; footer?: ComponentChildren; children: ComponentChildren }) {
+  return (
+    <div class="sheet-backdrop" onClick={(e) => e.target === e.currentTarget && props.onClose()}>
+      <div class="sheet" role="dialog" aria-modal="true" aria-label={props.title}>
+        <div class="sheet-head">
+          <span class="grabber" aria-hidden="true" />
+          <h2>
+            {props.icon && <Icon name={props.icon} />}
+            {props.title}
+          </h2>
+          <button class="icon-button" onClick={props.onClose} title="Закрыть" aria-label="Закрыть">
+            <Icon name="x" />
+          </button>
+        </div>
+        <div class="sheet-body">{props.children}</div>
+        {props.footer && <div class="sheet-foot">{props.footer}</div>}
+      </div>
+    </div>
+  );
+}
+
+/** A titled block of controls inside a sheet. */
+function Group({ icon, label, children }: { icon: IconName; label: string; children: ComponentChildren }) {
+  return (
+    <div class="group">
+      <div class="group-title">
+        <Icon name={icon} />
+        {label}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function Empty({ icon, title, children }: { icon: IconName; title: string; children?: ComponentChildren }) {
+  return (
+    <div class="empty">
+      <span class="empty-art">
+        <Icon name={icon} />
+      </span>
+      <p class="empty-title">{title}</p>
+      {children && <p class="muted">{children}</p>}
+    </div>
+  );
+}
+
+const isShared = (l: { members: number[]; owner_id: number }) => l.members.length > 0 || l.owner_id !== me.value?.id;
 
 function personName(id: number): string {
   return me.value?.people.find((p) => p.id === id)?.name ?? "?";
@@ -215,13 +304,13 @@ function PushToggle() {
 
   return (
     <button
-      class={`bell ${state === "on" ? "on" : ""}`}
+      class={`icon-button ${state === "on" ? "on" : ""}`}
       onClick={toggle}
       disabled={busy}
       title={state === "on" ? "Уведомления включены" : "Включить уведомления"}
       aria-label={state === "on" ? "Выключить уведомления" : "Включить уведомления"}
     >
-      {state === "on" ? "🔔" : "🔕"}
+      <Icon name={state === "on" ? "bell" : "bellOff"} />
     </button>
   );
 }
@@ -234,24 +323,92 @@ function ListFilter() {
   for (const t of openTasks.value) if (t.list_id !== null) counts.set(t.list_id, (counts.get(t.list_id) ?? 0) + 1);
   return (
     <div class="chips filter">
-      <button class={`chip small ${listFilter.value === null ? "on" : ""}`} onClick={() => (listFilter.value = null)}>
+      <button class={`chip ${listFilter.value === null ? "on" : ""}`} onClick={() => (listFilter.value = null)}>
         Все
       </button>
       {lists.map((l) => (
-        <button key={l.id} class={`chip small ${listFilter.value === l.id ? "on" : ""}`} onClick={() => (listFilter.value = l.id)}>
+        <button key={l.id} class={`chip ${listFilter.value === l.id ? "on" : ""}`} onClick={() => (listFilter.value = l.id)}>
+          {isShared(l) && <Icon name="users" />}
           {l.name}
-          {l.members.length > 0 || l.owner_id !== me.value?.id ? " 👥" : ""}
           {counts.get(l.id) ? <span class="chip-count">{counts.get(l.id)}</span> : null}
         </button>
       ))}
-      <button class="chip small" onClick={() => (managingLists.value = true)} aria-label="Настроить списки">
-        ⚙︎
+      <button class="chip round" onClick={() => (managingLists.value = true)} title="Настроить списки" aria-label="Настроить списки">
+        <Icon name="sliders" />
       </button>
     </div>
   );
 }
 
 /** The calendar subscription: a secret link for Apple or Google Calendar. */
+const HOURS = Array.from({ length: 24 }, (_, h) => h);
+const CHANNELS: [Channel, string][] = [
+  ["both", "Telegram и push"],
+  ["telegram", "Только Telegram"],
+  ["push", "Только push"],
+];
+
+/** Each person's own: digest and review hours, quiet hours, where reminders go. */
+function SettingsSheet() {
+  const [prefs, setPrefs] = useState<Prefs | null>(null);
+  const close = () => (showingSettings.value = false);
+  useEffect(() => {
+    api<Prefs>("GET", "settings").then(setPrefs, () => showToast("Не получилось загрузить настройки"));
+  }, []);
+
+  async function change(changes: Partial<Prefs>) {
+    try {
+      setPrefs(await api<Prefs>("PATCH", "settings", changes));
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "Не получилось сохранить");
+    }
+  }
+
+  const hourSelect = (value: number, onChange: (h: number) => void, label: string, off?: string) => (
+    <select class="input" aria-label={label} value={value} onChange={(e) => onChange(Number(e.currentTarget.value))}>
+      {off && <option value={-1}>{off}</option>}
+      {HOURS.map((h) => (
+        <option key={h} value={h}>
+          {h}:00
+        </option>
+      ))}
+    </select>
+  );
+
+  return (
+    <Sheet title="Мои настройки" icon="sliders" onClose={close}>
+      {prefs && (
+        <>
+          <Group icon="sun" label="Утренняя сводка">
+            {hourSelect(prefs.digest_hour, (h) => change({ digest_hour: h }), "Час утренней сводки", "Не присылать")}
+          </Group>
+          <Group icon="inbox" label="Разбор недели (воскресенье)">
+            {hourSelect(prefs.review_hour, (h) => change({ review_hour: h }), "Час разбора недели", "Не предлагать")}
+          </Group>
+          <Group icon="bellOff" label="Тихие часы — повторы ждут утра">
+            <div class="row">
+              {hourSelect(prefs.quiet_start, (h) => change({ quiet_start: h }), "Начало тихих часов")}
+              <span class="muted">—</span>
+              {hourSelect(prefs.quiet_end, (h) => change({ quiet_end: h }), "Конец тихих часов")}
+            </div>
+            {prefs.quiet_start === prefs.quiet_end && <p class="muted small">Одинаковые часы — тихих часов нет.</p>}
+          </Group>
+          <Group icon="bell" label="Куда присылать напоминания">
+            <div class="chips">
+              {CHANNELS.map(([key, label]) => (
+                <button key={key} class={`chip ${prefs.channel === key ? "on" : ""}`} aria-pressed={prefs.channel === key} onClick={() => change({ channel: key })}>
+                  {label}
+                </button>
+              ))}
+            </div>
+            <p class="muted small">«Только push» без включённых уведомлений в браузере всё равно придёт в Telegram.</p>
+          </Group>
+        </>
+      )}
+    </Sheet>
+  );
+}
+
 function CalendarSheet() {
   const [links, setLinks] = useState<{ url: string; webcal: string } | null>(null);
   const close = () => (showingCalendar.value = false);
@@ -266,37 +423,32 @@ function CalendarSheet() {
   }
 
   return (
-    <div class="sheet-backdrop" onClick={(e) => e.target === e.currentTarget && close()}>
-      <div class="sheet" role="dialog" aria-modal="true">
-        <div class="sheet-head">
-          <h2>📅 Задачи в календаре</h2>
-          <button class="link muted" onClick={close}>
-            Закрыть
+    <Sheet title="Задачи в календаре" icon="calendar" onClose={close}>
+      <p class="lead">
+        Подпишись — и задачи со временем и запланированные на день появятся в твоём календаре и будут обновляться сами.
+      </p>
+      {links && (
+        <>
+          <a class="button primary" href={links.webcal}>
+            Открыть в Календаре (iPhone, Mac)
+          </a>
+          <div class="copy-row">
+            <input class="input" readOnly value={links.url} aria-label="Ссылка на календарь" onFocus={(e) => e.currentTarget.select()} />
+            <button class="button ghost" onClick={() => navigator.clipboard.writeText(links.url).then(() => showToast("Скопировано"))}>
+              <Icon name="copy" />
+              Скопировать
+            </button>
+          </div>
+          <p class="muted small">
+            Google: calendar.google.com → «Другие календари» → ＋ → «По URL» → вставить ссылку. Ссылка секретная: кто её знает, видит
+            твои задачи.
+          </p>
+          <button class="link muted" onClick={renew}>
+            Сделать новую ссылку
           </button>
-        </div>
-        <p class="muted small">
-          Подпишись — и задачи со временем и запланированные на день появятся в твоём календаре и будут обновляться сами.
-        </p>
-        {links && (
-          <>
-            <a class="button primary" href={links.webcal}>
-              Открыть в Календаре (iPhone, Mac)
-            </a>
-            <input class="item-input" readOnly value={links.url} onFocus={(e) => e.currentTarget.select()} />
-            <button class="button" onClick={() => navigator.clipboard.writeText(links.url).then(() => showToast("Скопировано"))}>
-              Скопировать ссылку
-            </button>
-            <p class="muted small">
-              Google: calendar.google.com → «Другие календари» → ＋ → «По URL» → вставить ссылку. Ссылка секретная: кто её знает, видит
-              твои задачи.
-            </p>
-            <button class="link muted" onClick={renew}>
-              Сделать новую ссылку
-            </button>
-          </>
-        )}
-      </div>
-    </div>
+        </>
+      )}
+    </Sheet>
   );
 }
 
@@ -305,27 +457,30 @@ function CommandSheet() {
   const command = commandAnswer.value!;
   const close = () => (commandAnswer.value = null);
   return (
-    <div class="sheet-backdrop" onClick={(e) => e.target === e.currentTarget && close()}>
-      <div class="sheet" role="dialog" aria-modal="true">
-        <p class="answer">🤖 {command.answer}</p>
-        <div class="sheet-actions">
-          {command.token ? (
-            <>
-              <button class="button" onClick={close}>
-                Отмена
-              </button>
-              <button class="button primary" onClick={() => runPlan(command.token!)}>
-                ✅ Сделать
-              </button>
-            </>
-          ) : (
-            <button class="button primary" onClick={close}>
-              Понятно
+    <Sheet
+      title={command.token ? "Сделать так?" : "Ответ"}
+      icon="sparkles"
+      onClose={close}
+      footer={
+        command.token ? (
+          <>
+            <button class="button ghost" onClick={close}>
+              Отмена
             </button>
-          )}
-        </div>
-      </div>
-    </div>
+            <button class="button primary" onClick={() => runPlan(command.token!)}>
+              <Icon name="check" />
+              Сделать
+            </button>
+          </>
+        ) : (
+          <button class="button primary" onClick={close}>
+            Понятно
+          </button>
+        )
+      }
+    >
+      <p class="answer">{command.answer}</p>
+    </Sheet>
   );
 }
 
@@ -336,66 +491,70 @@ function ListsSheet() {
   const others = (me.value?.people ?? []).filter((p) => p.id !== myId);
   const close = () => (managingLists.value = false);
   return (
-    <div class="sheet-backdrop" onClick={(e) => e.target === e.currentTarget && close()}>
-      <div class="sheet" role="dialog" aria-modal="true">
-        <div class="sheet-head">
-          <h2>Списки</h2>
-          <button class="link muted" onClick={close}>
-            Закрыть
-          </button>
-        </div>
-        <ul class="lists">
-          {(me.value?.lists ?? []).map((l) => (
-            <li key={l.id}>
-              <span class="list-name">{l.name}</span>
-              {l.owner_id === myId ? (
-                <span class="chips">
-                  {others.map((p) => {
-                    const on = l.members.includes(p.id);
-                    return (
-                      <button key={p.id} class={`chip small ${on ? "on" : ""}`} onClick={() => shareList(l, p.id, !on)}>
-                        {on ? "👥 " : ""}
-                        {p.name}
-                      </button>
-                    );
-                  })}
-                </span>
-              ) : (
-                <span class="chips">
-                  <span class="muted small">список {personName(l.owner_id)}</span>
-                  <button class="chip small" onClick={() => myId && confirm(`Выйти из списка «${l.name}»?`) && shareList(l, myId, false)}>
-                    Выйти
-                  </button>
-                </span>
-              )}
-            </li>
-          ))}
-        </ul>
-        <button class="link" onClick={() => ((managingLists.value = false), (showingCalendar.value = true))}>
-          📅 Задачи в календаре iPhone, Mac или Google
+    <Sheet title="Списки" onClose={close}>
+      <ul class="lists">
+        {(me.value?.lists ?? []).map((l) => (
+          <li key={l.id}>
+            <span class="list-name">
+              <Icon name={isShared(l) ? "users" : "list"} />
+              {l.name}
+            </span>
+            {l.owner_id === myId ? (
+              <span class="chips">
+                {others.map((p) => {
+                  const on = l.members.includes(p.id);
+                  return (
+                    <button key={p.id} class={`chip small ${on ? "on" : ""}`} aria-pressed={on} onClick={() => shareList(l, p.id, !on)}>
+                      {on && <Icon name="check" />}
+                      {p.name}
+                    </button>
+                  );
+                })}
+              </span>
+            ) : (
+              <span class="chips">
+                <span class="muted small">список {personName(l.owner_id)}</span>
+                <button class="chip small" onClick={() => myId && confirm(`Выйти из списка «${l.name}»?`) && shareList(l, myId, false)}>
+                  Выйти
+                </button>
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
+      {others.length > 0 && <p class="muted small">Нажми на имя, чтобы открыть список: его задачи увидят оба, отмечать может любой.</p>}
+      <form
+        class="new-list"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          if (name.trim() && (await addList(name.trim()))) setName("");
+        }}
+      >
+        <input class="input" value={name} placeholder="Новый список" aria-label="Новый список" maxLength={40} onInput={(e) => setName(e.currentTarget.value)} />
+        <button class="button ghost" type="submit" disabled={!name.trim()} aria-label="Добавить список">
+          <Icon name="plus" />
         </button>
-        {others.length > 0 && <p class="muted small">Нажми на имя, чтобы открыть список: его задачи увидят оба, отмечать может любой.</p>}
-        <form
-          class="new-list"
-          onSubmit={async (e) => {
-            e.preventDefault();
-            if (name.trim() && (await addList(name.trim()))) setName("");
-          }}
-        >
-          <input class="item-input" value={name} placeholder="＋ Новый список" maxLength={40} onInput={(e) => setName(e.currentTarget.value)} />
-        </form>
-      </div>
-    </div>
+      </form>
+      <button class="nav-row" onClick={() => ((managingLists.value = false), (showingCalendar.value = true))}>
+        <Icon name="calendar" />
+        <span>Задачи в календаре iPhone, Mac или Google</span>
+        <Icon name="chevron" />
+      </button>
+      <button class="nav-row" onClick={() => ((managingLists.value = false), (showingSettings.value = true))}>
+        <Icon name="sliders" />
+        <span>Мои настройки: сводка, тихие часы, уведомления</span>
+        <Icon name="chevron" />
+      </button>
+    </Sheet>
   );
 }
 
 function MyDay() {
   if (myDay.value.length === 0) {
     return (
-      <div class="empty">
-        <p>На сегодня ничего.</p>
-        <p class="muted">Открой задачу во «Все» и нажми «☀️ В мой день» — или добавь новую внизу.</p>
-      </div>
+      <Empty icon="sun" title="На сегодня чисто">
+        Открой задачу во «Все» и нажми «В мой день» — или добавь новую внизу.
+      </Empty>
     );
   }
   return (
@@ -410,12 +569,13 @@ function MyDay() {
 function Week() {
   return (
     <>
-      {week.value.map(({ noon, tasks }) => (
-        <section key={noon}>
-          <h2>{dayTitle(noon, now.value)}</h2>
-          {tasks.length === 0 ? (
-            <p class="muted small day-empty">свободно</p>
-          ) : (
+      {week.value.map(({ noon, tasks }, i) => (
+        <section class={`block ${tasks.length === 0 ? "free" : ""}`} key={noon}>
+          <h2 class={`block-title ${i === 0 ? "today" : ""}`}>
+            {dayTitle(noon, now.value)}
+            {tasks.length === 0 && <span class="block-note">свободно</span>}
+          </h2>
+          {tasks.length > 0 && (
             <ul class="tasks">
               {tasks.map((task) => (
                 <TaskRow key={task.id} task={task} />
@@ -429,20 +589,14 @@ function Week() {
 }
 
 function SearchResults() {
-  if (found.value.length === 0) return <div class="empty muted">Ничего не нашлось.</div>;
+  if (found.value.length === 0) return <Empty icon="search" title="Ничего не нашлось" />;
   return (
     <ul class="tasks">
       {found.value.map((task) =>
         task.status === "open" ? (
           <TaskRow key={task.id} task={task} />
         ) : (
-          <li class="task done" key={task.id}>
-            <span class="check checked" />
-            <span class="body">
-              <span class="text">{task.text}</span>
-              {task.done_at && <span class="when">сделано {showDue(task.done_at, now.value)}</span>}
-            </span>
-          </li>
+          <DoneRow key={task.id} task={task} when={task.done_at && `сделано ${showDue(task.done_at, now.value)}`} />
         ),
       )}
     </ul>
@@ -452,19 +606,19 @@ function SearchResults() {
 function OpenList() {
   if (openTasks.value.length === 0) {
     return (
-      <div class="empty">
-        <p>Пока ничего не запланировано.</p>
-        <p class="muted">
-          Напиши внизу, например: <i>завтра в 10 позвонить в банк</i>
-        </p>
-      </div>
+      <Empty icon="sparkles" title="Пока ничего не запланировано">
+        Напиши внизу, например: <i>завтра в 10 позвонить в банк</i>
+      </Empty>
     );
   }
   return (
     <>
       {groups.value.map((group) => (
-        <section key={group.title}>
-          <h2 class={group.tone === "alert" ? "alert" : ""}>{group.title}</h2>
+        <section class="block" key={group.title}>
+          <h2 class={`block-title ${group.tone === "alert" ? "alert" : ""}`}>
+            {group.title}
+            <span class="block-count">{group.tasks.length}</span>
+          </h2>
           <ul class="tasks">
             {group.tasks.map((task) => (
               <TaskRow key={task.id} task={task} />
@@ -476,55 +630,144 @@ function OpenList() {
   );
 }
 
+/** The circle's tick, drawn when the task is done. */
+function Tick() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M7 12.5l3.2 3.2L17 9" />
+    </svg>
+  );
+}
+
+/** How long the tick and the folding row take before the task leaves the list. */
+const CLOSING_MS = 460;
+
 function TaskRow({ task }: { task: Task }) {
+  const [closing, setClosing] = useState(false);
   const overdue = task.due_at !== null && task.due_at <= now.value;
   const myId = me.value?.id;
-  const people =
-    task.owner_id === myId && task.assignee_id !== myId
-      ? ` · → ${personName(task.assignee_id)}`
-      : task.owner_id !== myId && task.assignee_id === myId
-        ? ` · просит ${personName(task.owner_id)}`
-        : task.owner_id !== myId
-          ? ` · ${personName(task.owner_id)}`
-          : "";
+  // Under "Все" the group's title already says "когда-нибудь".
+  const grouped = tab.value === "open" && !query.value.trim();
+  const done = task.checklist.filter((i) => i.done).length;
+  // Under a day of the week the date is in the title already.
+  const timeOnly = tab.value === "week" && !query.value.trim() && !overdue;
+
+  function complete() {
+    if (closing) return;
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return void closeTask(task, "done");
+    setClosing(true);
+    setTimeout(() => closeTask(task, "done"), CLOSING_MS);
+  }
+
   return (
-    <li class="task">
-      <button class="check" aria-label="Готово" onClick={() => closeTask(task, "done")} />
-      <button class="body" onClick={() => (editing.value = { task, askWhen: false })}>
-        <span class="text">
-          {task.important && <span class="star">⭐ </span>}
-          {task.text}
+    <li class={`task ${closing ? "closing" : ""} ${overdue ? "overdue" : ""}`}>
+      <div class="task-in">
+        <button class="check" aria-label="Готово" onClick={complete}>
+          <Tick />
+        </button>
+        <button class="body" onClick={() => (editing.value = { task, askWhen: false })}>
+          <span class="text">{task.text}</span>
+          <span class="meta">
+            {task.due_at !== null && (
+              <span class={`m when ${overdue ? "alert" : ""}`}>
+                <Icon name={overdue && task.nags > 0 ? "bell" : "clock"} />
+                {timeOnly ? clock(task.due_at) : showDue(task.due_at, now.value)}
+                {overdue && task.nags > 0 && " · напоминаю"}
+              </span>
+            )}
+            {task.due_at === null && task.someday && !grouped && (
+              <span class="m">
+                <Icon name="cloud" />
+                когда-нибудь
+              </span>
+            )}
+            {task.due_at === null && task.planned_on === dayKey(now.value) && tab.value !== "day" && (
+              <span class="m warm" title="В моём дне">
+                <Icon name="sun" />
+                сегодня
+              </span>
+            )}
+            {task.repeat && (
+              <span class="m">
+                <Icon name="repeat" />
+                {repeatLabel(task.repeat, task.repeat_every)}
+              </span>
+            )}
+            {task.owner_id === myId && task.assignee_id !== myId ? (
+              <span class="m">
+                <Icon name="arrowRight" />
+                {personName(task.assignee_id)}
+              </span>
+            ) : task.owner_id !== myId ? (
+              <span class="m">
+                <Icon name="user" />
+                {task.assignee_id === myId ? `просит ${personName(task.owner_id)}` : personName(task.owner_id)}
+              </span>
+            ) : null}
+            {task.list_name && listFilter.value === null && (
+              <span class="m">
+                <Icon name="list" />
+                {task.list_name}
+              </span>
+            )}
+            {task.checklist.length > 0 && (
+              <span class="m">
+                <Icon name="checklist" />
+                {done}/{task.checklist.length}
+              </span>
+            )}
+            {task.notes && (
+              <span class="m" title="Есть заметка">
+                <Icon name="note" />
+              </span>
+            )}
+          </span>
+        </button>
+        {task.important && (
+          <span class="star" title="Важно">
+            <Icon name="star" filled />
+          </span>
+        )}
+      </div>
+    </li>
+  );
+}
+
+function DoneRow({ task, when, children }: { task: Task; when: string | null | 0; children?: ComponentChildren }) {
+  return (
+    <li class="task done">
+      <div class="task-in">
+        <span class="check checked">
+          <Tick />
         </span>
-        <span class={`when ${overdue ? "alert" : ""}`}>
-          {task.due_at === null ? (task.someday ? "когда-нибудь" : "без времени") : showDue(task.due_at, now.value)}
-          {overdue && task.nags > 0 && " · напоминаю"}
-          {task.repeat && ` · 🔁 ${REPEAT_LABELS[task.repeat].toLowerCase()}`}
-          {people}
-          {task.list_name && listFilter.value === null && ` · ${task.list_name}`}
-          {task.checklist.length > 0 && ` · ☑ ${task.checklist.filter((i) => i.done).length}/${task.checklist.length}`}
-          {task.notes && " · 📝"}
-          {task.due_at === null && task.planned_on === dayKey(now.value) && tab.value !== "day" && " · ☀️"}
+        <span class="body">
+          <span class="text">{task.text}</span>
+          {when && (
+            <span class="meta">
+              <span class="m">{when}</span>
+            </span>
+          )}
         </span>
-      </button>
+        {children}
+      </div>
     </li>
   );
 }
 
 function DoneList() {
-  if (doneTasks.value.length === 0) return <div class="empty muted">Здесь появится то, что сделано.</div>;
+  if (doneTasks.value.length === 0) return <Empty icon="check" title="Здесь появится то, что сделано" />;
   return (
     <ul class="tasks">
       {doneTasks.value.map((task) => (
-        <li class="task done" key={task.id}>
-          <span class="check checked" />
-          <span class="body">
-            <span class="text">{task.text}</span>
-            {task.done_at && <span class="when">{showDue(task.done_at, now.value)}</span>}
-          </span>
-          <button class="link" onClick={() => reopenTask(task)}>
-            Вернуть
-          </button>
-        </li>
+        <DoneRow key={task.id} task={task} when={task.done_at && showDue(task.done_at, now.value)}>
+          {/* A done time of a repeating task: the task itself is already waiting for the next time. */}
+          {!task.is_copy && (
+            <button class="link" onClick={() => reopenTask(task)}>
+              <Icon name="undo" />
+              Вернуть
+            </button>
+          )}
+        </DoneRow>
       ))}
     </ul>
   );
@@ -550,17 +793,20 @@ function AddBar() {
 
   return (
     <form class="add" onSubmit={submit}>
-      <input
-        value={text}
-        onInput={(e) => setText(e.currentTarget.value)}
-        placeholder="Что и когда напомнить?"
-        enterKeyHint="send"
-        maxLength={500}
-        aria-label="Новая задача"
-      />
-      <button class="send" type="submit" disabled={!text.trim() && !busy} aria-label="Добавить">
-        {busy ? <span class="spinner" /> : "↑"}
-      </button>
+      <div class="composer">
+        <Icon name="sparkles" />
+        <input
+          value={text}
+          onInput={(e) => setText(e.currentTarget.value)}
+          placeholder="Что и когда напомнить?"
+          enterKeyHint="send"
+          maxLength={500}
+          aria-label="Новая задача"
+        />
+        <button class="send" type="submit" disabled={!text.trim() && !busy} aria-label="Добавить">
+          {busy ? <span class="spinner" /> : <Icon name="arrowUp" />}
+        </button>
+      </div>
     </form>
   );
 }
@@ -569,6 +815,7 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
   const [text, setText] = useState(task.text);
   const [due, setDue] = useState<number | null>(task.due_at);
   const [repeat, setRepeat] = useState<Repeat | null>(task.repeat);
+  const [every, setEvery] = useState(task.repeat_every || 1);
   const [assignee, setAssignee] = useState(task.assignee_id);
   const [inList, setInList] = useState<number | null>(task.list_id);
   const [someday, setSomeday] = useState(task.someday);
@@ -581,7 +828,6 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
   const [busy, setBusy] = useState(false);
   const lists = me.value?.lists ?? [];
   const people = me.value?.people ?? [];
-  const dialog = useRef<HTMLDivElement>(null);
   const close = () => (editing.value = null);
 
   useEffect(() => {
@@ -618,6 +864,7 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
     if (text.trim() !== task.text) changes.text = text.trim();
     if (due !== task.due_at) changes.due_at = due;
     if (repeat !== task.repeat) changes.repeat = due === null ? null : repeat;
+    if (repeat && every !== task.repeat_every) changes.repeat_every = every;
     if (assignee !== task.assignee_id) changes.assignee_id = assignee;
     if (inList !== task.list_id) changes.list_id = inList;
     if (due === null && someday !== task.someday) changes.someday = someday;
@@ -630,101 +877,129 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
     setBusy(false);
   }
 
+  const chip = (on: boolean, small = true) => `chip ${small ? "small" : ""} ${on ? "on" : ""}`;
+
   return (
-    <div class="sheet-backdrop" onClick={(e) => e.target === e.currentTarget && close()}>
-      <div class="sheet" role="dialog" aria-modal="true" ref={dialog}>
-        <div class="sheet-head">
-          <h2>{askWhen ? "Когда напомнить?" : "Задача"}</h2>
-          <button class="link muted" onClick={close}>
-            Закрыть
+    <Sheet
+      title={askWhen ? "Когда напомнить?" : "Задача"}
+      onClose={close}
+      footer={
+        <>
+          <button class="button danger" onClick={() => (close(), closeTask(task, "delete"))} disabled={busy}>
+            <Icon name="trash" />
+            Удалить
           </button>
-        </div>
-        <textarea value={text} onInput={(e) => setText(e.currentTarget.value)} rows={2} maxLength={300} />
-        <div class="chips">
-          <button class={`chip ${important ? "on" : ""}`} onClick={() => setImportant(!important)} disabled={busy}>
-            ⭐ Важно
+          <button class="button primary" onClick={() => save()} disabled={busy || !text.trim()}>
+            Сохранить
           </button>
-          <button
-            class={`chip ${plannedOn === today ? "on" : ""}`}
-            onClick={() => setPlannedOn(plannedOn === today ? null : today)}
-            disabled={busy}
-          >
-            ☀️ В мой день
-          </button>
-        </div>
+        </>
+      }
+    >
+      <textarea class="title-input" value={text} aria-label="Текст задачи" onInput={(e) => setText(e.currentTarget.value)} rows={2} maxLength={300} />
+      <div class="chips toggles">
+        <button class={`${chip(important, false)} warm`} aria-pressed={important} onClick={() => setImportant(!important)} disabled={busy}>
+          <Icon name="star" filled={important} />
+          Важно
+        </button>
+        <button
+          class={`${chip(plannedOn === today, false)} warm`}
+          aria-pressed={plannedOn === today}
+          onClick={() => setPlannedOn(plannedOn === today ? null : today)}
+          disabled={busy}
+        >
+          <Icon name="sun" />В мой день
+        </button>
+      </div>
+      <Group icon="clock" label="Когда">
         <div class="chips">
           {quickPicks(now.value).map((pick) => (
-            <button key={pick.label} class={`chip ${due === pick.ts ? "on" : ""}`} onClick={() => pickTime(pick.ts)} disabled={busy}>
+            <button key={pick.label} class={chip(due === pick.ts)} onClick={() => pickTime(pick.ts)} disabled={busy}>
               {pick.label}
             </button>
           ))}
-          <button class={`chip ${due === null && !someday ? "on" : ""}`} onClick={() => pickTime(null)} disabled={busy}>
-            📥 Во входящие
+          <button class={chip(due === null && !someday)} onClick={() => pickTime(null)} disabled={busy}>
+            <Icon name="inbox" />
+            Во входящие
           </button>
-          <button class={`chip ${due === null && someday ? "on" : ""}`} onClick={() => pickTime(null, true)} disabled={busy}>
-            💭 Когда-нибудь
+          <button class={chip(due === null && someday)} onClick={() => pickTime(null, true)} disabled={busy}>
+            <Icon name="cloud" />
+            Когда-нибудь
           </button>
         </div>
-        <label class="field">
-          <span class="muted small">Или точное время</span>
+        <label class="exact">
+          <span>Точное время</span>
           <input
+            class="input"
             type="datetime-local"
             value={due === null ? "" : toInput(due)}
             min={toInput(now.value)}
             onInput={(e) => setDue(fromInput(e.currentTarget.value))}
           />
         </label>
-        <div class="field">
-          <span class="muted small">Повторять</span>
-          <div class="chips">
-            {([null, "daily", "weekdays", "weekly", "monthly"] as (Repeat | null)[]).map((r) => (
-              <button
-                key={r ?? "once"}
-                class={`chip small ${repeat === r ? "on" : ""}`}
-                onClick={() => setRepeat(r)}
-                disabled={busy || (r !== null && due === null)}
-              >
-                {r ? REPEAT_LABELS[r] : "Один раз"}
-              </button>
-            ))}
-          </div>
+        <div class="group-title sub">
+          <Icon name="repeat" />
+          Повторять
         </div>
-        <div class="field">
-          <span class="muted small">Список</span>
-          <div class="chips">
-            <button class={`chip small ${inList === null ? "on" : ""}`} onClick={() => setInList(null)} disabled={busy}>
-              Без списка
+        <div class="chips">
+          {([null, "daily", "weekdays", "weekly", "monthly", "yearly"] as (Repeat | null)[]).map((r) => (
+            <button key={r ?? "once"} class={chip(repeat === r)} onClick={() => setRepeat(r)} disabled={busy || (r !== null && due === null)}>
+              {r ? REPEAT_LABELS[r] : "Один раз"}
             </button>
-            {lists.map((l) => (
-              <button key={l.id} class={`chip small ${inList === l.id ? "on" : ""}`} onClick={() => setInList(l.id)} disabled={busy}>
-                {l.name}
-                {l.members.length > 0 || l.owner_id !== me.value?.id ? " 👥" : ""}
-              </button>
-            ))}
-            {task.list_id !== null && !lists.some((l) => l.id === task.list_id) && (
-              <button class="chip small on" disabled>
-                {task.list_name}
-              </button>
-            )}
-            <button class="chip small" onClick={newList} disabled={busy}>
-              ＋ Новый
+          ))}
+        </div>
+        {repeat && repeat !== "weekdays" && (
+          <div class="row every">
+            <span class="muted small">Раз в</span>
+            <button class="icon-button small" aria-label="Чаще" onClick={() => setEvery(Math.max(1, every - 1))} disabled={busy || every <= 1}>
+              −
             </button>
+            <span class="every-value">{every}</span>
+            <button class="icon-button small" aria-label="Реже" onClick={() => setEvery(Math.min(99, every + 1))} disabled={busy}>
+              <Icon name="plus" />
+            </button>
+            <span class="muted small">— {repeatLabel(repeat, every)}</span>
           </div>
+        )}
+      </Group>
+      <Group icon="list" label="Список">
+        <div class="chips">
+          <button class={chip(inList === null)} onClick={() => setInList(null)} disabled={busy}>
+            Без списка
+          </button>
+          {lists.map((l) => (
+            <button key={l.id} class={chip(inList === l.id)} onClick={() => setInList(l.id)} disabled={busy}>
+              {isShared(l) && <Icon name="users" />}
+              {l.name}
+            </button>
+          ))}
+          {task.list_id !== null && !lists.some((l) => l.id === task.list_id) && (
+            <button class="chip small on" disabled>
+              {task.list_name}
+            </button>
+          )}
+          <button class="chip small dashed" onClick={newList} disabled={busy}>
+            <Icon name="plus" />
+            Новый
+          </button>
         </div>
         {people.length > 1 && (
-          <div class="field">
-            <span class="muted small">Кому напоминать</span>
+          <>
+            <div class="group-title sub">
+              <Icon name="user" />
+              Кому напоминать
+            </div>
             <div class="chips">
               {people.map((p) => (
-                <button key={p.id} class={`chip small ${assignee === p.id ? "on" : ""}`} onClick={() => setAssignee(p.id)} disabled={busy}>
+                <button key={p.id} class={chip(assignee === p.id)} onClick={() => setAssignee(p.id)} disabled={busy}>
                   {p.id === me.value?.id ? "Мне" : p.name}
                 </button>
               ))}
             </div>
-          </div>
+          </>
         )}
-        <div class="field">
-          <span class="muted small">Чек-лист</span>
+      </Group>
+      <Group icon="checklist" label={items.length > 0 ? `Чек-лист · ${items.filter((i) => i.done).length}/${items.length}` : "Чек-лист"}>
+        {items.length > 0 && (
           <ul class="checklist">
             {items.map((item, i) => (
               <li key={i}>
@@ -736,46 +1011,41 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
                   />
                   <span class={item.done ? "done" : ""}>{item.text}</span>
                 </label>
-                <button class="link muted" aria-label="Убрать пункт" onClick={() => setItems(items.filter((_, j) => j !== i))}>
-                  ✕
+                <button class="icon-button small" title="Убрать пункт" aria-label="Убрать пункт" onClick={() => setItems(items.filter((_, j) => j !== i))}>
+                  <Icon name="x" />
                 </button>
               </li>
             ))}
           </ul>
-          <input
-            class="item-input"
-            value={newItem}
-            placeholder="＋ Пункт"
-            maxLength={200}
-            onInput={(e) => setNewItem(e.currentTarget.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && newItem.trim()) {
-                e.preventDefault();
-                setItems([...items, { text: newItem.trim(), done: false }]);
-                setNewItem("");
-              }
-            }}
-          />
-        </div>
-        <label class="field">
-          <span class="muted small">Заметка</span>
-          <textarea
-            value={notes}
-            onInput={(e) => setNotes(e.currentTarget.value)}
-            rows={3}
-            maxLength={4000}
-            placeholder="Телефон, ссылка, подробности…"
-          />
-        </label>
-        <div class="sheet-actions">
-          <button class="button danger" onClick={() => (close(), closeTask(task, "delete"))} disabled={busy}>
-            Удалить
-          </button>
-          <button class="button primary" onClick={() => save()} disabled={busy || !text.trim()}>
-            Сохранить
-          </button>
-        </div>
-      </div>
-    </div>
+        )}
+        <input
+          class="input"
+          value={newItem}
+          placeholder="Новый пункт — и Enter"
+          aria-label="Новый пункт"
+          enterKeyHint="done"
+          maxLength={200}
+          onInput={(e) => setNewItem(e.currentTarget.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && newItem.trim()) {
+              e.preventDefault();
+              setItems([...items, { text: newItem.trim(), done: false }]);
+              setNewItem("");
+            }
+          }}
+        />
+      </Group>
+      <Group icon="note" label="Заметка">
+        <textarea
+          class="input"
+          value={notes}
+          aria-label="Заметка"
+          onInput={(e) => setNotes(e.currentTarget.value)}
+          rows={3}
+          maxLength={4000}
+          placeholder="Телефон, ссылка, подробности…"
+        />
+      </Group>
+    </Sheet>
   );
 }
