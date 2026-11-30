@@ -63,7 +63,7 @@ def test_parse_error_is_raised_for_a_dead_api(store, settings):
 
 
 def test_caption_is_a_task(store, settings):
-    bot, tg, _ = make_bot(store, settings, parsed(True, "оплатить счёт", "2026-12-01T10:00"))
+    bot, _tg, _ = make_bot(store, settings, parsed(True, "оплатить счёт", "2026-12-01T10:00"))
     say(bot, "завтра в 10 оплатить счёт", caption=True)
     assert [t.text for t in store.open_for(ME)] == ["оплатить счёт"]
 
@@ -72,7 +72,7 @@ def test_caption_is_a_task(store, settings):
 
 
 def test_new_task_right_after_when_is_not_its_answer(store, settings):
-    bot, tg, messages = make_bot(
+    bot, _tg, _messages = make_bot(
         store, settings,
         parsed(True, "купить фильтр", None),
         # Read as an answer about the filter, the AI names the other task:
@@ -89,7 +89,7 @@ def test_new_task_right_after_when_is_not_its_answer(store, settings):
 def test_reply_to_a_reminder_moves_it(store, settings):
     task = store.add(ME, ME, "полить цветы", ts("2026-11-30 13:00"), NOW)
     store.sent(task.id, ts("2026-11-30 13:00"), 777, ts("2026-11-30 13:30"))
-    bot, tg, messages = make_bot(store, settings, parsed(True, "полить цветы", "2026-11-30T16:00"))
+    bot, _tg, messages = make_bot(store, settings, parsed(True, "полить цветы", "2026-11-30T16:00"))
     say(bot, "через 2 часа", reply_to=777)
     fresh = store.get(task.id)
     assert (fresh.due_at, fresh.next_at, fresh.nags) == (ts("2026-11-30 16:00"), ts("2026-11-30 16:00"), 0)

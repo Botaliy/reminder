@@ -40,7 +40,7 @@ def test_reminds_and_nags_until_done(store, settings):
 
 def test_nags_wait_out_the_night(store, settings):
     task = store.add(ME, ME, "выключить утюг", ts("2026-11-30 22:45"), ts("2026-11-30 20:00"))
-    scheduler, tg, clock = make(store, settings, ts("2026-11-30 22:45"))
+    scheduler, _tg, _clock = make(store, settings, ts("2026-11-30 22:45"))
     asyncio.run(scheduler.tick())
     assert store.get(task.id).next_at == ts("2026-12-01 08:00")
 

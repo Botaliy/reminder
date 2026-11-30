@@ -55,7 +55,7 @@ def test_a_private_list_stays_private(store):
 
 
 def test_share_from_the_bot_and_add_to_it(store, settings):
-    bot, tg, messages = make_bot(store, settings, parsed(True, "молоко", None, list="Покупки"))
+    bot, tg, _messages = make_bot(store, settings, parsed(True, "молоко", None, list="Покупки"))
     say(bot, "/share Покупки Лена")
     assert any(m["chat_id"] == WIFE and "открыл(а) тебе список «Покупки»" in m["text"] for m in tg.sent)
     assert shop(store)["members"] == [WIFE]

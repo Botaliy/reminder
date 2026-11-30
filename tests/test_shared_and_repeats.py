@@ -55,7 +55,7 @@ def test_next_occurrence():
 
 
 def test_repeating_task_from_a_phrase_and_done(store, settings):
-    bot, tg, messages = make_bot(
+    bot, tg, _messages = make_bot(
         store, settings, parsed(True, "вынести мусор", "2026-12-07T09:00", repeat="weekly"),
     )
     say(bot, ME, "каждый понедельник в 9 вынести мусор")
@@ -112,7 +112,7 @@ def test_task_for_someone_else(store, settings):
 
 
 def test_unknown_name_means_me(store, settings):
-    bot, tg, _ = make_bot(store, settings, parsed(True, "x", "2026-11-30T18:00", assignee="Пётр"))
+    bot, _tg, _ = make_bot(store, settings, parsed(True, "x", "2026-11-30T18:00", assignee="Пётр"))
     say(bot, ME, "напомни Петру x")
     assert store.open_for(ME)[0].assignee_id == ME
 

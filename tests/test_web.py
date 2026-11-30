@@ -11,7 +11,7 @@ from app.bot import Bot
 from app.db import CANCELLED, DONE, OPEN
 from app.parse import Parser
 from app.web import build_app, check_init_data
-from tests.conftest import parsed, ME, STRANGER, WIFE, Clock, FakeMessages, FakeTelegram, ts
+from tests.conftest import ME, STRANGER, WIFE, Clock, FakeMessages, FakeTelegram, parsed, ts
 
 NOW = ts("2026-11-30 14:00")
 JSON = {"Content-Type": "application/json"}

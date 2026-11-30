@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from app.bot import Bot
 from app.db import CANCELLED, DONE, OPEN
 from app.parse import Parser
-from tests.conftest import parsed, ME, STRANGER, WIFE, Clock, FakeMessages, FakeTelegram, ts
+from tests.conftest import ME, STRANGER, WIFE, Clock, FakeMessages, FakeTelegram, parsed, ts
 
 NOW = ts("2026-11-30 14:00")
 
@@ -66,7 +66,7 @@ def test_task_without_a_time_asks_when_and_takes_a_typed_answer(store, settings)
 
 
 def test_an_answer_without_a_time_is_a_new_task(store, settings):
-    bot, tg, _ = make(
+    bot, _tg, _ = make(
         store, settings,
         parsed(is_task=True, text="купить фильтр", due=None),
         parsed(is_task=False, text="купить фильтр", due=None),
@@ -122,7 +122,7 @@ def test_someone_elses_task(store, settings):
 
 
 def test_snooze(store, settings):
-    bot, tg, _ = make(store, settings)
+    bot, _tg, _ = make(store, settings)
     task = store.add(ME, ME, "полить цветы", ts("2026-11-30 13:00"), NOW)
     press(bot, ME, f"snz:{task.id}:15")
     assert store.get(task.id).next_at == NOW + 15 * 60

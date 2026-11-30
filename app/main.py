@@ -17,9 +17,9 @@ from app.config import Settings
 from app.db import Store
 from app.parse import Parser
 from app.push import Push
-from app.voice import Transcriber
 from app.scheduler import Scheduler
 from app.telegram import Telegram, TelegramError
+from app.voice import Transcriber
 from app.web import build_app
 
 log = logging.getLogger("reminders")

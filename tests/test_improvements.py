@@ -67,7 +67,7 @@ def test_cleanup(store):
 
 
 def test_several_tasks_in_one_message(store, settings):
-    bot, tg, messages = make_bot(
+    bot, _tg, messages = make_bot(
         store, settings,
         parsed(True, "купить молоко", None, others=["в 6 позвонить маме", "завтра отчёт"]),
         parsed(True, "позвонить маме", "2026-11-30T18:00"),

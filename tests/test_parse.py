@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.parse import ParseError, Parser, due_to_ts
-from tests.conftest import parsed, TZ, FakeMessages, ts
+from tests.conftest import TZ, FakeMessages, parsed, ts
 
 NOW = ts("2026-11-30 14:00")
 

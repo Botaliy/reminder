@@ -28,18 +28,32 @@ from dataclasses import dataclass
 
 from app import views
 from app.actions import (
-    LimitReached, PendingPlans, apply_steps, assignee_id, close_task, created, list_id, plan_for, read_message, retimed,
+    LimitReached,
+    PendingPlans,
+    apply_steps,
+    assignee_id,
+    close_task,
+    created,
+    list_id,
+    plan_for,
+    read_message,
+    retimed,
     tell,
 )
 from app.config import Settings
-from app.prefs import (
-    CHANNELS, DIGEST_CHOICES, QUIET_CHOICES, REVIEW_CHOICES, next_choice, prefs_of,
-)
 from app.db import CANCELLED, DONE, OPEN, Store, Task
 from app.parse import MAX_TEXT_CHARS, ParseError, Parser
-from app.voice import Transcriber, VoiceError
+from app.prefs import (
+    CHANNELS,
+    DIGEST_CHOICES,
+    QUIET_CHOICES,
+    REVIEW_CHOICES,
+    next_choice,
+    prefs_of,
+)
 from app.telegram import Telegram, TelegramError
 from app.times import MORNING_HOUR, after_quiet_hours, at_hour, next_weekday_at, same_time_tomorrow
+from app.voice import Transcriber, VoiceError
 
 log = logging.getLogger("reminders.bot")
 
