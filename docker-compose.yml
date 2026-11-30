@@ -9,6 +9,14 @@ services:
     # and greek-cards. One Python process: bot, scheduler and web server.
     # ~105 MB right after start (anthropic, pydantic, cryptography for push).
     mem_limit: 200m
+    # /health is 503 when the bot or the scheduler is stuck (and the process
+    # exits by itself after 10 minutes of that, for restart: to bring it back).
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=5)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     # The docker default keeps logs forever.
     logging:
       driver: json-file

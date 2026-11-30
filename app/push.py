@@ -10,6 +10,7 @@ The endpoint comes from the page, so the server would post wherever it says:
 only the known push services are accepted.
 """
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -69,27 +70,30 @@ class Push:
         self.public_key = b64urlencode(raw)
 
     async def send(self, user_id: int, payload: dict) -> int:
-        """To every browser the person subscribed; how many took it."""
-        delivered = 0
-        for sub in self.store.subscriptions_of(user_id):
-            info = {"endpoint": sub["endpoint"], "keys": {"p256dh": sub["p256dh"], "auth": sub["auth"]}}
-            try:
-                await webpush_async(
-                    info, json.dumps(payload, ensure_ascii=False),
-                    vapid_private_key=self.vapid, vapid_claims={"sub": self.subject},
-                    ttl=TTL_SECONDS, headers={"Urgency": "high"},
-                    timeout=aiohttp.ClientTimeout(total=10),  # type: ignore[arg-type]
-                    aiohttp_session=self.session,
-                )
-                delivered += 1
-            except WebPushException as e:
-                status = getattr(e.response, "status", None)
-                if status in (404, 410):
-                    # Unsubscribed or expired: it won't come back.
-                    self.store.drop_subscription(sub["endpoint"])
-                    log.info("Dropped a gone subscription of %s", user_id)
-                else:
-                    log.warning("Push to %s failed: %s", user_id, status or type(e).__name__)
-            except (aiohttp.ClientError, TimeoutError, ValueError) as e:
-                log.warning("Push to %s failed: %s", user_id, type(e).__name__)
-        return delivered
+        """To every browser the person subscribed, all at once (one slow push
+        service mustn't delay the rest, or Telegram); how many took it."""
+        results = await asyncio.gather(*(self._send_one(user_id, sub, payload) for sub in self.store.subscriptions_of(user_id)))
+        return sum(results)
+
+    async def _send_one(self, user_id: int, sub: dict, payload: dict) -> bool:
+        info = {"endpoint": sub["endpoint"], "keys": {"p256dh": sub["p256dh"], "auth": sub["auth"]}}
+        try:
+            await webpush_async(
+                info, json.dumps(payload, ensure_ascii=False),
+                vapid_private_key=self.vapid, vapid_claims={"sub": self.subject},
+                ttl=TTL_SECONDS, headers={"Urgency": "high"},
+                timeout=aiohttp.ClientTimeout(total=10),  # type: ignore[arg-type]
+                aiohttp_session=self.session,
+            )
+            return True
+        except WebPushException as e:
+            status = getattr(e.response, "status", None)
+            if status in (404, 410):
+                # Unsubscribed or expired: it won't come back.
+                self.store.drop_subscription(sub["endpoint"])
+                log.info("Dropped a gone subscription of %s", user_id)
+            else:
+                log.warning("Push to %s failed: %s", user_id, status or type(e).__name__)
+        except (aiohttp.ClientError, TimeoutError, ValueError) as e:
+            log.warning("Push to %s failed: %s", user_id, type(e).__name__)
+        return False

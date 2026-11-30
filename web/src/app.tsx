@@ -6,7 +6,7 @@ import {
   addTask, type Changes, closeTask, doneTasks, editing, groups, logout, me, now, offline, openTasks, reopenTask,
   saveTask, showTab, showToast, start, tab, toast,
 } from "./state";
-import { tgInitData } from "./telegram";
+import { initDataStale, tgInitData } from "./telegram";
 
 export function App() {
   if (me.value === undefined) return <div class="splash" />;
@@ -62,7 +62,11 @@ function Login() {
       <h1>Напоминания</h1>
       <p class="muted">Записать, не забыть, получить напоминание вовремя.</p>
       {tgInitData() ? (
-        <p class="problem">Тебя нет в списке пользователей этого бота.</p>
+        <p class="problem">
+          {initDataStale()
+            ? "Приложение открыто слишком давно — закрой его и открой заново из бота."
+            : "Тебя нет в списке пользователей этого бота."}
+        </p>
       ) : (
         <>
           <a
@@ -91,9 +95,9 @@ function Login() {
 function Main() {
   // Back from Telegram or another app: the bot may have changed things.
   useEffect(() => {
-    const onVisible = () => document.visibilityState === "visible" && void showTab(tab.value);
+    const onVisible = () => document.visibilityState === "visible" && void showTab(tab.value, true);
     document.addEventListener("visibilitychange", onVisible);
-    const timer = setInterval(() => document.visibilityState === "visible" && void showTab(tab.value), 60_000);
+    const timer = setInterval(() => document.visibilityState === "visible" && void showTab(tab.value, true), 60_000);
     return () => {
       document.removeEventListener("visibilitychange", onVisible);
       clearInterval(timer);

@@ -47,6 +47,7 @@ class Scheduler:
         self.settings = settings
         self.push = push
         self.clock = clock
+        self.last_tick = int(clock())
 
     def next_nag(self, sent_at: int, nags_before: int) -> int:
         minutes = NAG_MINUTES[min(nags_before, len(NAG_MINUTES) - 1)]
@@ -64,11 +65,20 @@ class Scheduler:
     async def tick(self) -> None:
         now = int(self.clock())
         for task in self.store.due(now):
-            # Sending the ones before took time: this one may be done by now.
-            fresh = self.store.get(task.id)
-            if fresh and fresh.status == OPEN and fresh.next_at is not None and fresh.next_at <= now:
-                await self.remind(fresh, now)
-        await self.digests(now)
+            # One broken task must not hold up everyone else's reminders.
+            try:
+                # Sending the ones before took time: this one may be done by now.
+                fresh = self.store.get(task.id)
+                if fresh and fresh.status == OPEN and fresh.next_at is not None and fresh.next_at <= now:
+                    await self.remind(fresh, now)
+            except Exception:
+                log.exception("Reminder %s failed", task.id)
+        try:
+            await self.digests(now)
+        except Exception:
+            log.exception("Digests failed")
+        # For /health: the scheduler is alive.
+        self.last_tick = now
 
     async def remind(self, task: Task, now: int) -> None:
         assert task.next_at is not None
@@ -101,11 +111,14 @@ class Scheduler:
             return
         day, day_end = moment.date().isoformat(), at_hour(now, s.tz, 0, days=1)
         for user_id in s.allowed:
-            if not self.store.mark_digest(user_id, day):
+            if self.store.digest_sent(user_id, day):
                 continue
             text = views.digest(self.store.open_for(user_id), s.tz, now, day_end)
             if text:
                 try:
                     await self.tg.send(user_id, text)
                 except TelegramError as e:
+                    # Not marked: the next tick tries again (within the window).
                     log.warning("Digest for %s not sent: %s", user_id, e)
+                    continue
+            self.store.mark_digest(user_id, day)

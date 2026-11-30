@@ -30,6 +30,10 @@ class Settings(BaseSettings):
 
     data_dir: Path = Path("data")
 
+    # Pinged every 5 minutes while the app is healthy (e.g. a check on
+    # https://healthchecks.io), which tells you when the pings stop. Empty = off.
+    healthcheck_url: str = ""
+
     # The web app: its public https address (the bot's menu button opens it as a
     # Mini App); empty = no menu button. The port it listens on inside docker.
     web_url: str = ""

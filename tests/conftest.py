@@ -47,6 +47,9 @@ class FakeTelegram:
     async def edit(self, chat_id, message_id, text, buttons=None):
         self.edited.append({"chat_id": chat_id, "id": message_id, "text": text, "buttons": buttons or []})
 
+    async def typing(self, chat_id):
+        pass
+
     async def delete(self, chat_id, message_id):
         self.deleted.append(message_id)
 

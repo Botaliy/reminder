@@ -5,12 +5,23 @@ Only the people in USERS get answers; anyone else is ignored without a word
 button checks that the task belongs to whoever pressed it.
 
 Updates are handled one at a time: with a few people that's plenty, and the
-"when?" state below never races itself.
+"when?" state below never races itself. The AI has a short timeout, so a hung
+API can't hold up everyone's buttons for long.
+
+A task is never lost to the AI: when it's down or today's budget is spent,
+the text is saved as it is and the bot asks "when?" with buttons.
+
+A new time for a task comes three ways: a reply to the bot's message about
+it, a quick-pick button, or the next message after "when?" — but only if
+that message is just a time; "завтра в 10 позвонить в банк" right after
+"купить фильтр" is a new task, not the filter's time.
 """
 
 import asyncio
 import logging
+import re
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -18,7 +29,7 @@ from app import views
 from app.actions import LimitReached, assignee_id, close_task, created, read_message
 from app.config import Settings
 from app.db import CANCELLED, DONE, OPEN, Store, Task
-from app.parse import ParseError, Parser, Result
+from app.parse import MAX_TEXT_CHARS, ParseError, Parser
 from app.telegram import Telegram, TelegramError
 from app.times import same_time_tomorrow
 
@@ -27,6 +38,15 @@ log = logging.getLogger("reminders.bot")
 # The bot asked "when?" and waits this long for a typed answer.
 WHEN_WAIT_SECONDS = 600
 MAX_SNOOZE_MINUTES = 24 * 60
+# The bot's own messages about tasks, for replies to them: the last this many.
+REMEMBERED_MESSAGES = 1000
+
+
+def same_task(a: str, b: str) -> bool:
+    """Whether the AI kept the task's text: if not, the message had a new task in it."""
+    def norm(text: str) -> str:
+        return re.sub(r"[^\w]+", " ", text.casefold()).strip()
+    return norm(a) == norm(b)
 
 
 @dataclass
@@ -45,8 +65,12 @@ class Bot:
         self.parser = parser
         self.settings = settings
         self.clock = clock
-        # Who was asked "when?" about which task: their next message is the answer.
+        # Who was asked "when?" about which task: their next message may be the answer.
         self.waiting: dict[int, Waiting] = {}
+        # For /health: when getUpdates last worked.
+        self.last_ok = int(clock())
+        # (chat, message id) of the bot's messages about a task -> its id.
+        self.messages: OrderedDict[tuple[int, int], int] = OrderedDict()
 
     @property
     def tz(self):
@@ -64,6 +88,7 @@ class Bot:
                 log.warning("getUpdates failed: %s", e)
                 await asyncio.sleep(5)
                 continue
+            self.last_ok = self.now()
             for update in updates:
                 offset = update["update_id"] + 1
                 try:
@@ -87,9 +112,10 @@ class Bot:
         if not isinstance(user_id, int) or user_id not in self.settings.allowed:
             log.info("Ignored a stranger: id=%s @%s", user_id, sender.get("username"))
             return
-        text = (message.get("text") or "").strip()
+        # A photo or a forwarded file: its caption is the task.
+        text = (message.get("text") or message.get("caption") or "").strip()
         if not text:
-            await self.tg.send(user_id, "Пока понимаю только текст.")
+            await self.tg.send(user_id, "Пока понимаю только текст или подпись к фото.")
             return
         if text.startswith("/"):
             self.waiting.pop(user_id, None)
@@ -106,27 +132,42 @@ class Bot:
             else:
                 await self.tg.send(user_id, views.help_text(self.settings.web_url))
             return
-        await self.on_text(user_id, text)
+        reply_to = (message.get("reply_to_message") or {}).get("message_id")
+        await self.on_text(user_id, text, reply_to)
 
-    async def on_text(self, user_id: int, text: str) -> None:
+    def remember(self, user_id: int, message_id: int, task_id: int) -> None:
+        self.messages[(user_id, message_id)] = task_id
+        while len(self.messages) > REMEMBERED_MESSAGES:
+            self.messages.popitem(last=False)
+
+    def task_replied_to(self, user_id: int, message_id: int) -> Task | None:
+        task_id = self.messages.get((user_id, message_id))
+        task = self.store.get(task_id) if task_id else self.store.by_reminder(user_id, message_id)
+        if task and task.status == OPEN and user_id in (task.owner_id, task.assignee_id):
+            return task
+        return None
+
+    async def on_text(self, user_id: int, text: str, reply_to: int | None = None) -> None:
         now = self.now()
+        await self.tg.typing(user_id)
+
+        # A reply to the bot's message about a task: a new time for it.
+        replied = self.task_replied_to(user_id, reply_to) if reply_to else None
+        if replied:
+            self.waiting.pop(user_id, None)
+            await self.retime(user_id, replied, text, now, sure=True)
+            return
+
         waiting = self.waiting.pop(user_id, None)
         if waiting and waiting.until > now:
             task = self.store.get(waiting.task_id)
-            if task and task.status == OPEN:
-                result = await self.parse(user_id, text, now, task_for_when=task.text)
-                if result is None:
-                    return
-                if result.due_at is not None:
-                    self.store.set_due(task.id, result.due_at)
-                    if result.repeat:
-                        self.store.set_repeat(task.id, result.repeat)
-                    await self.send_planned(user_id, task.id, now)
-                    return
-                # No time in the answer: it's not an answer, it's a new task.
+            if task and task.status == OPEN and await self.retime(user_id, task, text, now, sure=False):
+                return
 
-        result = await self.parse(user_id, text, now)
-        if result is None:
+        try:
+            result = await read_message(self.store, self.parser, self.settings, user_id, text, now)
+        except (LimitReached, ParseError) as e:
+            await self.save_as_is(user_id, text, now, limit=isinstance(e, LimitReached))
             return
         if not result.is_task:
             await self.tg.send(
@@ -141,26 +182,44 @@ class Bot:
         else:
             await self.send_planned(user_id, task.id, now)
 
-    async def parse(self, user_id: int, text: str, now: int, task_for_when: str | None = None) -> Result | None:
-        """The AI's reading of a message, or None after telling the person why not."""
+    async def retime(self, user_id: int, task: Task, text: str, now: int, sure: bool) -> bool:
+        """A new time for the task from a message. sure: it was a reply to the
+        task's message, so it can only be about this task. Otherwise it counts
+        only if it's just a time; False: it's something else, a new task."""
         try:
-            return await read_message(self.store, self.parser, self.settings, user_id, text, now, task_for_when)
-        except LimitReached:
-            await self.tg.send(user_id, views.LIMIT_REACHED)
-        except ParseError:
-            await self.tg.send(user_id, views.PARSE_FAILED)
-        return None
+            result = await read_message(self.store, self.parser, self.settings, user_id, text, now, task.text)
+        except (LimitReached, ParseError) as e:
+            if not sure:
+                # Without the AI we can't tell a time from a new task: keep the question open.
+                self.waiting[user_id] = Waiting(task.id, now + WHEN_WAIT_SECONDS)
+            await self.tg.send(user_id, views.LIMIT_REACHED if isinstance(e, LimitReached) else views.PICK_WITH_BUTTONS)
+            return True
+        if result.due_at is None or not (sure or same_task(result.text, task.text)):
+            if sure:
+                await self.tg.send(user_id, views.NO_TIME_HEARD)
+            return sure
+        self.store.set_due(task.id, result.due_at)
+        if result.repeat:
+            self.store.set_repeat(task.id, result.repeat)
+        await self.send_planned(user_id, task.id, now)
+        return True
+
+    async def save_as_is(self, user_id: int, text: str, now: int, limit: bool) -> None:
+        """The AI is down or today's budget is spent: keep the text, ask when."""
+        task = self.store.add(user_id, user_id, " ".join(text.split())[:MAX_TEXT_CHARS], None, now)
+        await self.tg.send(user_id, views.LIMIT_SAVED if limit else views.AI_DOWN_SAVED)
+        await self.ask_when(user_id, task, now)
 
     async def ask_when(self, user_id: int, task: Task, now: int) -> None:
         self.waiting[user_id] = Waiting(task.id, now + WHEN_WAIT_SECONDS)
         text, buttons = views.ask_when(task, self.tz, now)
-        await self.tg.send(user_id, text, buttons)
+        self.remember(user_id, await self.tg.send(user_id, text, buttons), task.id)
 
     async def send_planned(self, user_id: int, task_id: int, now: int) -> None:
         task = self.store.get(task_id)
         if task:
             text, buttons = views.planned(task, self.tz, now, self.settings.allowed)
-            await self.tg.send(user_id, text, buttons)
+            self.remember(user_id, await self.tg.send(user_id, text, buttons), task.id)
 
     def list_view(self, user_id: int):
         return views.task_list(

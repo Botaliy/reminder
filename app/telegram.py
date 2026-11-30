@@ -59,6 +59,13 @@ class Telegram:
         )
         return message["message_id"]
 
+    async def typing(self, chat_id: int) -> None:
+        """"печатает…" while the AI reads; nice to have, so errors are ignored."""
+        try:
+            await self.call("sendChatAction", chat_id=chat_id, action="typing")
+        except TelegramError:
+            pass
+
     async def edit(self, chat_id: int, message_id: int, text: str, buttons: Buttons | None = None) -> None:
         """Without buttons the old ones go away."""
         try:

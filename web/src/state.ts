@@ -3,6 +3,7 @@ import { api, ApiError, type Me, type Repeat, type Task } from "./api";
 import { haptic } from "./telegram";
 
 const SNAPSHOT_KEY = "reminders:tasks";
+const ME_KEY = "reminders:me";
 
 /** undefined: still finding out; null: needs to log in. */
 export const me = signal<Me | null | undefined>(undefined);
@@ -81,21 +82,37 @@ function failed(error: unknown): void {
   showToast(error instanceof Error ? error.message : "Что-то пошло не так");
 }
 
+function cachedMe(): Me | null {
+  try {
+    return JSON.parse(localStorage.getItem(ME_KEY) ?? "null");
+  } catch {
+    return null;
+  }
+}
+
 export async function start(): Promise<void> {
   try {
     me.value = await api<Me>("GET", "me");
+    localStorage.setItem(ME_KEY, JSON.stringify(me.value));
     await refresh();
   } catch (error) {
     if (error instanceof ApiError && error.status === 401) me.value = null;
     else if (error instanceof ApiError && error.status === 0) {
-      // Offline at launch: show the last known tasks rather than a login screen.
+      // Offline at launch: the last known tasks, as the last known person.
       offline.value = true;
-      me.value = { id: 0, name: "", bot: "", people: [], push_key: null };
+      me.value = cachedMe() ?? { id: 0, name: "", bot: "", people: [], push_key: null };
     } else failed(error);
   }
 }
 
-export async function refresh(): Promise<void> {
+/** quiet: a background refresh (timer, back to the tab) — no toasts or buzz,
+ * only the offline banner. */
+export async function refresh(quiet = false): Promise<void> {
+  if (offline.value && me.value?.id === 0) {
+    // Started offline without a cached profile: get it now that we may be back.
+    await start();
+    return;
+  }
   try {
     const open = await api<{ tasks: Task[] }>("GET", "tasks");
     setOpen(open.tasks);
@@ -104,16 +121,19 @@ export async function refresh(): Promise<void> {
     }
     offline.value = false;
   } catch (error) {
-    failed(error);
+    if (quiet && error instanceof ApiError && error.status === 0) offline.value = true;
+    else failed(error);
   }
 }
 
 /** Free text, read by the AI on the server. True if it became a task. */
 export async function addTask(text: string): Promise<boolean> {
   try {
-    const { task } = await api<{ task: Task }>("POST", "tasks", { text });
+    const { task, note } = await api<{ task: Task; note?: string }>("POST", "tasks", { text });
     setOpen([...openTasks.value, task]);
     haptic("success");
+    // Saved without the AI: say so, the "when?" sheet opens below.
+    if (note) showToast(note);
     if (task.due_at === null) editing.value = { task, askWhen: true };
     return true;
   } catch (error) {
@@ -165,9 +185,9 @@ export async function reopenTask(task: Task): Promise<void> {
   }
 }
 
-export async function showTab(which: "open" | "done"): Promise<void> {
+export async function showTab(which: "open" | "done", quiet = false): Promise<void> {
   tab.value = which;
-  await refresh();
+  await refresh(quiet);
 }
 
 export async function logout(): Promise<void> {
@@ -175,6 +195,7 @@ export async function logout(): Promise<void> {
     await api("POST", "logout");
   } finally {
     localStorage.removeItem(SNAPSHOT_KEY);
+    localStorage.removeItem(ME_KEY);
     openTasks.value = [];
     me.value = null;
   }

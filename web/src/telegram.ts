@@ -40,6 +40,13 @@ export function tgInitData(): string {
   return window.Telegram?.WebApp?.initData ?? "";
 }
 
+/** Telegram's signature on initData is accepted for a day (the server's
+ * MAX_INIT_DATA_AGE): a Mini App left open longer must be reopened. */
+export function initDataStale(): boolean {
+  const authDate = Number(new URLSearchParams(tgInitData()).get("auth_date"));
+  return authDate > 0 && Date.now() / 1000 - authDate > 24 * 3600;
+}
+
 export function haptic(type: "success" | "warning" | "error"): void {
   window.Telegram?.WebApp?.HapticFeedback?.notificationOccurred(type);
 }

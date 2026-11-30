@@ -138,7 +138,9 @@ def test_daily_limit(store, settings):
     say(bot, ME, "завтра в 10 a")
     say(bot, ME, "завтра в 11 b")
     assert len(messages.calls) == 1
-    assert "лимит" in tg.sent[-1]["text"]
+    # Not lost: saved as written, and the bot asks when.
+    assert "Лимит" in tg.sent[-2]["text"] and tg.sent[-1]["text"].startswith("Когда напомнить: завтра в 11 b?")
+    assert [t.text for t in store.open_for(ME)] == ["a", "завтра в 11 b"]
 
 
 def test_list(store, settings):

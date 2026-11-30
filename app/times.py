@@ -100,14 +100,17 @@ def _step(moment: datetime.datetime, repeat: str, anchor_day: int) -> datetime.d
     return moment.replace(year=year, month=month, day=min(anchor_day, last))
 
 
-def next_occurrence(due_at: int, repeat: str, tz: ZoneInfo, after: int) -> int:
+def next_occurrence(due_at: int, repeat: str, tz: ZoneInfo, after: int, day: int | None = None) -> int:
     """The repeat's first time later than `after`, at the same wall-clock time
-    as due_at (10:00 stays 10:00 across daylight saving)."""
+    as due_at (10:00 stays 10:00 across daylight saving). day: for monthly,
+    the day of the month it's meant for, when due_at was moved to a short
+    month's last day."""
     start = local(due_at, tz)
+    anchor = day or start.day
     # Wall time without the zone: stepping by days must not drift an hour at DST.
     moment = start.replace(tzinfo=None)
     for _ in range(5000):  # ~13 years of days: plenty, and never an endless loop
-        moment = _step(moment, repeat, start.day)
+        moment = _step(moment, repeat, anchor)
         ts = to_ts(moment.replace(tzinfo=tz))
         if ts > after:
             return ts

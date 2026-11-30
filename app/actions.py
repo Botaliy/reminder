@@ -11,7 +11,7 @@ from app.config import Settings
 from app.db import DONE, Store, Task
 from app.parse import Parser, Result
 from app.telegram import Telegram, TelegramError
-from app.times import next_occurrence
+from app.times import local, next_occurrence
 
 log = logging.getLogger("reminders.actions")
 
@@ -70,8 +70,9 @@ async def close_task(
     was pressed on) loses its buttons; if someone else asked for the task,
     they're told."""
     if status == DONE and task.repeat and task.due_at is not None:
-        next_due = next_occurrence(task.due_at, task.repeat, settings.tz, now)
-        if not store.advance(task.id, next_due, now):
+        day = task.repeat_day or local(task.due_at, settings.tz).day
+        next_due = next_occurrence(task.due_at, task.repeat, settings.tz, now, day)
+        if not store.advance(task.id, next_due, now, day if task.repeat == "monthly" else None):
             return None
         view = views.done_repeating(task, next_due, settings.tz, now)
     else:

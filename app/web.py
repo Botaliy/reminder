@@ -32,6 +32,7 @@ from app.db import CANCELLED, DONE, OPEN, REPEATS, Store, Task
 from app.parse import MAX_TEXT_CHARS, ParseError, Parser
 from app.push import Push, endpoint_ok, keys_ok
 from app.telegram import Telegram
+from app.times import after_quiet_hours
 
 log = logging.getLogger("reminders.web")
 
@@ -83,6 +84,7 @@ def error(status: int, message: str) -> web.Response:
 def build_app(
     store: Store, parser: Parser, tg: Telegram, settings: Settings, bot_username: str,
     clock: Callable[[], float] = time.time, dist: Path = DIST, push: Push | None = None,
+    healthy: Callable[[], bool] = lambda: True,
 ) -> web.Application:
     def now() -> int:
         return int(clock())
@@ -224,10 +226,11 @@ def build_app(
         else:
             try:
                 result = await read_message(store, parser, settings, user_id, text, now())
-            except LimitReached:
-                return error(429, "На сегодня лимит разборов исчерпан")
-            except ParseError:
-                return error(503, "Не получилось разобрать, попробуй ещё раз")
+            except (LimitReached, ParseError) as e:
+                # Never lose a task to the AI: keep the text, the page asks when.
+                task = store.add(user_id, user_id, text, None, now())
+                note = "Лимит разборов на сегодня исчерпан" if isinstance(e, LimitReached) else "ИИ сейчас не отвечает"
+                return web.json_response({"task": task_json(task), "note": f"{note} — записал как есть"}, status=201)
             if not result.is_task:
                 return error(422, "Не понял, что напомнить")
             text, due_at, repeat = result.text, result.due_at, result.repeat
@@ -237,34 +240,36 @@ def build_app(
         return web.json_response({"task": task_json(task)}, status=201)
 
     async def edit_task(request: web.Request) -> web.Response:
+        """Everything is checked first: a bad field changes nothing."""
         task, data = own_task(request), await body(request)
         if task.status != OPEN:
             return error(409, "Задача уже закрыта")
-        if "text" in data:
-            text = clean_text(data["text"])
-            if text is None:
-                return error(400, "Пустая задача")
+        text = clean_text(data["text"]) if "text" in data else task.text
+        if text is None:
+            return error(400, "Пустая задача")
+        due_ok, due_at = valid_due(data["due_at"]) if "due_at" in data else (True, task.due_at)
+        if not due_ok:
+            return error(400, "Это время не подходит")
+        repeat = data.get("repeat", task.repeat)
+        if not valid_repeat(repeat):
+            return error(400, "Непонятно, как повторять")
+        assignee = data.get("assignee_id", task.assignee_id)
+        if not valid_person(assignee):
+            return error(400, "Нет такого человека")
+
+        if text != task.text:
             store.set_text(task.id, text)
-        if "due_at" in data:
-            ok, due_at = valid_due(data["due_at"])
-            if not ok:
-                return error(400, "Это время не подходит")
-            if due_at != task.due_at:
-                store.set_due(task.id, due_at)
-        if "repeat" in data:
-            if not valid_repeat(data["repeat"]):
-                return error(400, "Непонятно, как повторять")
-            store.set_repeat(task.id, data["repeat"])
-        if "assignee_id" in data and data["assignee_id"] != task.assignee_id:
-            if not valid_person(data["assignee_id"]):
-                return error(400, "Нет такого человека")
-            store.set_assignee(task.id, data["assignee_id"])
+        if due_at != task.due_at:
+            store.set_due(task.id, due_at)
+        # A repeat needs a time to repeat from.
+        repeat = repeat if due_at is not None else None
+        if repeat != task.repeat:
+            store.set_repeat(task.id, repeat)
+        if assignee != task.assignee_id:
+            store.set_assignee(task.id, assignee)
             moved = store.get(task.id)
             if moved:
                 await created(tg, settings, moved, now())
-        fresh = store.get(task.id)
-        if fresh and fresh.repeat and fresh.due_at is None:
-            store.set_repeat(task.id, None)  # a repeat needs a time to repeat from
         return web.json_response({"task": task_json(store.get(task.id))})
 
     async def finish(request: web.Request, status: str) -> web.Response:
@@ -310,7 +315,10 @@ def build_app(
 
     async def reopen(request: web.Request) -> web.Response:
         task = own_task(request)
-        store.reopen(task.id, now())
+        current = now()
+        # Its time has passed: the reminders pick up in half an hour (not at night).
+        nag_at = after_quiet_hours(current + 1800, settings.tz, settings.quiet_start, settings.quiet_end)
+        store.reopen(task.id, current, nag_at)
         return web.json_response({"task": task_json(store.get(task.id))})
 
     # --- the page ---------------------------------------------------------
@@ -333,7 +341,8 @@ def build_app(
         })
 
     async def health(request: web.Request) -> web.Response:
-        return web.Response(text="ok")
+        """503 when the bot or the scheduler has stopped working."""
+        return web.Response(text="ok") if healthy() else web.Response(status=503, text="stuck")
 
     app = web.Application(middlewares=[headers, guard], client_max_size=64 * 1024)
     app.add_routes([

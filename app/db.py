@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     status      TEXT    NOT NULL DEFAULT 'open',
     created_at  INTEGER NOT NULL,
     done_at     INTEGER,
-    repeat      TEXT                        -- one of REPEATS; NULL = once
+    repeat      TEXT,                       -- one of REPEATS; NULL = once
+    repeat_day  INTEGER                     -- monthly: the day it was set for (31 stays 31 after a short month)
 );
 CREATE INDEX IF NOT EXISTS tasks_due ON tasks (status, next_at);
 CREATE INDEX IF NOT EXISTS tasks_assignee ON tasks (assignee_id, status);
@@ -76,7 +77,7 @@ CREATE TABLE IF NOT EXISTS digests (
 """
 
 # Columns added after the first release: (table, column, definition).
-MIGRATIONS = [("tasks", "repeat", "TEXT")]
+MIGRATIONS = [("tasks", "repeat", "TEXT"), ("tasks", "repeat_day", "INTEGER")]
 MAX_SUBSCRIPTIONS_PER_USER = 10
 
 LOGIN_SECONDS = 10 * 60
@@ -103,6 +104,7 @@ class Task:
     created_at: int
     done_at: int | None
     repeat: str | None = None
+    repeat_day: int | None = None
 
 
 class Store:
@@ -143,6 +145,13 @@ class Store:
         )
         return [self._task(r) for r in rows]
 
+    def by_reminder(self, user_id: int, msg_id: int) -> Task | None:
+        """The task whose live reminder is this message in this person's chat."""
+        row = self.db.execute(
+            "SELECT * FROM tasks WHERE assignee_id = ? AND msg_id = ? ORDER BY id DESC LIMIT 1", (user_id, msg_id)
+        ).fetchone()
+        return self._task(row) if row else None
+
     def open_asked_by(self, user_id: int) -> list[Task]:
         """Open tasks someone set for other people."""
         rows = self.db.execute(
@@ -161,7 +170,7 @@ class Store:
     def set_due(self, task_id: int, due_at: int | None) -> bool:
         """A new time for the task (None: no time); the reminders start over."""
         cur = self.db.execute(
-            "UPDATE tasks SET due_at = ?, next_at = ?, nags = 0 WHERE id = ? AND status = ?",
+            "UPDATE tasks SET due_at = ?, next_at = ?, nags = 0, repeat_day = NULL WHERE id = ? AND status = ?",
             (due_at, due_at, task_id, OPEN),
         )
         return cur.rowcount > 0
@@ -213,7 +222,9 @@ class Store:
         return [self._task(r) for r in rows]
 
     def set_repeat(self, task_id: int, repeat: str | None) -> bool:
-        cur = self.db.execute("UPDATE tasks SET repeat = ? WHERE id = ? AND status = ?", (repeat, task_id, OPEN))
+        cur = self.db.execute(
+            "UPDATE tasks SET repeat = ?, repeat_day = NULL WHERE id = ? AND status = ?", (repeat, task_id, OPEN)
+        )
         return cur.rowcount > 0
 
     def set_assignee(self, task_id: int, assignee_id: int) -> bool:
@@ -225,7 +236,7 @@ class Store:
         )
         return cur.rowcount > 0
 
-    def advance(self, task_id: int, next_due: int, now: int) -> bool:
+    def advance(self, task_id: int, next_due: int, now: int, repeat_day: int | None = None) -> bool:
         """A repeating task is done this time: a done copy goes to history and
         the task itself moves to its next time."""
         self.db.execute("BEGIN")
@@ -238,7 +249,8 @@ class Store:
             )
             if cur.rowcount:
                 self.db.execute(
-                    "UPDATE tasks SET due_at = ?, next_at = ?, nags = 0 WHERE id = ?", (next_due, next_due, task_id)
+                    "UPDATE tasks SET due_at = ?, next_at = ?, nags = 0, repeat_day = ? WHERE id = ?",
+                    (next_due, next_due, repeat_day, task_id),
                 )
             self.db.execute("COMMIT")
         except BaseException:
@@ -250,13 +262,15 @@ class Store:
         cur = self.db.execute("UPDATE tasks SET text = ? WHERE id = ? AND status = ?", (text, task_id, OPEN))
         return cur.rowcount > 0
 
-    def reopen(self, task_id: int, now: int) -> bool:
-        """Undo "done" or "delete": reminders come back if its time is still ahead."""
+    def reopen(self, task_id: int, now: int, nag_at: int) -> bool:
+        """Undo "done" or "delete": reminders come back — at its time if that's
+        still ahead, at nag_at if it has passed (undoing a missed tap must not
+        silence the task for good)."""
         cur = self.db.execute(
             """UPDATE tasks SET status = ?, done_at = NULL, nags = 0,
-                   next_at = CASE WHEN due_at > ? THEN due_at END
+                   next_at = CASE WHEN due_at IS NULL THEN NULL WHEN due_at > ? THEN due_at ELSE ? END
                WHERE id = ? AND status != ?""",
-            (OPEN, now, task_id, OPEN),
+            (OPEN, now, nag_at, task_id, OPEN),
         )
         return cur.rowcount > 0
 
@@ -335,6 +349,9 @@ class Store:
             self.db.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))
         else:
             self.db.execute("DELETE FROM push_subscriptions WHERE endpoint = ? AND user_id = ?", (endpoint, user_id))
+
+    def digest_sent(self, user_id: int, day: str) -> bool:
+        return self.db.execute("SELECT 1 FROM digests WHERE user_id = ? AND day = ?", (user_id, day)).fetchone() is not None
 
     def mark_digest(self, user_id: int, day: str) -> bool:
         """True the first time for this person and day."""
