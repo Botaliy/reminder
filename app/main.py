@@ -17,6 +17,7 @@ from app.config import Settings
 from app.db import Store
 from app.parse import Parser
 from app.push import Push
+from app.voice import Transcriber
 from app.scheduler import Scheduler
 from app.telegram import Telegram, TelegramError
 from app.web import build_app
@@ -59,7 +60,8 @@ async def main() -> None:
         parser = Parser(api, settings.ai_model)
         # Push needs the PWA, and the PWA needs its https address (also the VAPID contact).
         push = Push(store, session, settings.data_dir / "vapid.pem", settings.web_url) if settings.web_url else None
-        bot = Bot(tg, store, parser, settings)
+        voice = Transcriber(session, settings.groq_api_key, settings.voice_model) if settings.groq_api_key else None
+        bot = Bot(tg, store, parser, settings, voice=voice)
         scheduler = Scheduler(store, tg, settings, push=push)
         def healthy() -> bool:
             now = time.time()

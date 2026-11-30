@@ -64,6 +64,20 @@ class Telegram:
         )
         return message["message_id"]
 
+    async def download(self, file_id: str, max_bytes: int) -> bytes:
+        """A file someone sent (a voice note), up to max_bytes."""
+        info = await self.call("getFile", file_id=file_id)
+        if info.get("file_size", 0) > max_bytes or not info.get("file_path"):
+            raise TelegramError("getFile", None, "too big or gone")
+        url = self._url.replace("/bot", "/file/bot", 1) + info["file_path"]
+        try:
+            async with self._session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+                if resp.status != 200:
+                    raise TelegramError("download", resp.status, "")
+                return await resp.content.read(max_bytes + 1)
+        except (aiohttp.ClientError, TimeoutError) as e:
+            raise TelegramError("download", None, type(e).__name__) from None
+
     async def typing(self, chat_id: int) -> None:
         """"печатает…" while the AI reads; nice to have, so errors are ignored."""
         try:

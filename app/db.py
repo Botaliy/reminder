@@ -63,6 +63,14 @@ CREATE TABLE IF NOT EXISTS list_members (
     PRIMARY KEY (list_id, user_id)
 );
 
+CREATE TABLE IF NOT EXISTS voice_usage (
+    user_id INTEGER NOT NULL,
+    day     TEXT    NOT NULL,
+    notes   INTEGER NOT NULL DEFAULT 0,
+    seconds INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, day)
+);
+
 CREATE TABLE IF NOT EXISTS ai_usage (
     user_id       INTEGER NOT NULL,
     day           TEXT    NOT NULL,
@@ -635,6 +643,7 @@ class Store:
             (cutoff, f"review-{year}-W{week:02d}"),
         )
         self.db.execute("DELETE FROM ai_usage WHERE day < ?", (cutoff,))
+        self.db.execute("DELETE FROM voice_usage WHERE day < ?", (cutoff,))
 
     def user_settings(self, user_id: int) -> dict:
         row = self.db.execute("SELECT * FROM user_settings WHERE user_id = ?", (user_id,)).fetchone()
@@ -669,6 +678,17 @@ class Store:
         return cur.rowcount > 0
 
     # --- AI usage ---------------------------------------------------------
+
+    def voice_notes(self, user_id: int, day: str) -> int:
+        row = self.db.execute("SELECT notes FROM voice_usage WHERE user_id = ? AND day = ?", (user_id, day)).fetchone()
+        return row[0] if row else 0
+
+    def add_voice(self, user_id: int, day: str, seconds: int) -> None:
+        self.db.execute(
+            """INSERT INTO voice_usage (user_id, day, notes, seconds) VALUES (?, ?, 1, ?)
+               ON CONFLICT (user_id, day) DO UPDATE SET notes = notes + 1, seconds = seconds + excluded.seconds""",
+            (user_id, day, seconds),
+        )
 
     def ai_requests(self, user_id: int, day: str) -> int:
         row = self.db.execute(

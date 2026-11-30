@@ -18,6 +18,7 @@ that message is just a time; "завтра в 10 позвонить в банк"
 """
 
 import asyncio
+import datetime
 import logging
 import re
 import time
@@ -36,6 +37,7 @@ from app.prefs import (
 )
 from app.db import CANCELLED, DONE, OPEN, Store, Task
 from app.parse import MAX_TEXT_CHARS, ParseError, Parser
+from app.voice import Transcriber, VoiceError
 from app.telegram import Telegram, TelegramError
 from app.times import MORNING_HOUR, after_quiet_hours, at_hour, next_weekday_at, same_time_tomorrow
 
@@ -64,13 +66,14 @@ class Waiting:
 class Bot:
     def __init__(
         self, tg: Telegram, store: Store, parser: Parser, settings: Settings,
-        clock: Callable[[], float] = time.time,
+        clock: Callable[[], float] = time.time, voice: Transcriber | None = None,
     ):
         self.tg = tg
         self.store = store
         self.parser = parser
         self.settings = settings
         self.clock = clock
+        self.voice = voice
         # Who was asked "when?" about which task: their next message may be the answer.
         self.waiting: dict[int, Waiting] = {}
         # For /health: when getUpdates last worked.
@@ -122,6 +125,13 @@ class Bot:
         if not isinstance(user_id, int) or user_id not in self.settings.allowed:
             log.info("Ignored a stranger: id=%s @%s", user_id, sender.get("username"))
             return
+        reply_to = (message.get("reply_to_message") or {}).get("message_id")
+        voice = message.get("voice") or message.get("audio")
+        if voice:
+            text = await self.hear(user_id, voice)
+            if text:
+                await self.on_text(user_id, text, reply_to)
+            return
         # A photo or a forwarded file: its caption is the task.
         text = (message.get("text") or message.get("caption") or "").strip()
         if not text:
@@ -159,8 +169,35 @@ class Bot:
             else:
                 await self.tg.send(user_id, views.help_text(self.settings.web_url))
             return
-        reply_to = (message.get("reply_to_message") or {}).get("message_id")
         await self.on_text(user_id, text, reply_to)
+
+    async def hear(self, user_id: int, voice: dict) -> str | None:
+        """A voice note as text, or None after saying why not."""
+        if not self.voice:
+            await self.tg.send(user_id, views.VOICE_OFF)
+            return None
+        seconds = int(voice.get("duration") or 0)
+        if seconds > self.settings.voice_max_seconds:
+            await self.tg.send(user_id, views.VOICE_TOO_LONG.format(seconds=self.settings.voice_max_seconds))
+            return None
+        day = datetime.datetime.fromtimestamp(self.now(), self.tz).date().isoformat()
+        if self.store.voice_notes(user_id, day) >= self.settings.voice_daily_per_user:
+            await self.tg.send(user_id, views.VOICE_LIMIT)
+            return None
+        await self.tg.typing(user_id)
+        try:
+            # ~16 KB per second of Opus is plenty of room; Groq takes up to 25 MB.
+            audio = await self.tg.download(voice["file_id"], max_bytes=self.settings.voice_max_seconds * 32_000 + 100_000)
+            text = await self.voice.transcribe(audio)
+        except (TelegramError, VoiceError, KeyError):
+            await self.tg.send(user_id, views.VOICE_FAILED)
+            return None
+        self.store.add_voice(user_id, day, seconds)
+        if not text:
+            await self.tg.send(user_id, views.VOICE_EMPTY)
+            return None
+        await self.tg.send(user_id, views.heard(text))
+        return text
 
     def remember(self, user_id: int, message_id: int, task_id: int) -> None:
         self.messages[(user_id, message_id)] = task_id

@@ -50,6 +50,9 @@ class FakeTelegram:
     async def typing(self, chat_id):
         pass
 
+    async def download(self, file_id, max_bytes):
+        return b"OggS-fake-audio"
+
     async def delete(self, chat_id, message_id):
         self.deleted.append(message_id)
 

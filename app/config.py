@@ -15,6 +15,11 @@ class Settings(BaseSettings):
     users: str = ""
 
     anthropic_api_key: str
+    # Voice messages: a key from console.groq.com; empty = the bot asks for text.
+    groq_api_key: str = ""
+    voice_model: str = "whisper-large-v3-turbo"
+    voice_max_seconds: int = 90
+    voice_daily_per_user: int = 50
     ai_model: str = "claude-haiku-5-5"
     # Requests to the AI per person per day: a flood can't run up the bill.
     ai_daily_per_user: int = 100
