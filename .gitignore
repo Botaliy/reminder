@@ -8,3 +8,5 @@ data/*
 .ruff_cache/
 *.egg-info/
 .idea/
+web/node_modules/
+web/dist/

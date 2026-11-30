@@ -9,13 +9,13 @@ Updates are handled one at a time: with a few people that's plenty, and the
 """
 
 import asyncio
-import datetime
 import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
 from app import views
+from app.actions import LimitReached, close_task, closed_view, read_message
 from app.config import Settings
 from app.db import CANCELLED, DONE, OPEN, Store, Task
 from app.parse import ParseError, Parser, Result
@@ -93,11 +93,18 @@ class Bot:
             return
         if text.startswith("/"):
             self.waiting.pop(user_id, None)
-            command = text.split()[0].split("@")[0].lower()
-            if command == "/list":
+            command, _, arg = text.partition(" ")
+            command = command.split("@")[0].lower()
+            if command == "/start" and arg.startswith("login_"):
+                # The web app's "Войти через Telegram" opens the bot like this.
+                await self.tg.send(user_id, views.LOGIN_QUESTION, views.login_buttons(arg.removeprefix("login_")))
+            elif command == "/list":
                 await self.send_list(user_id)
+            elif command == "/logout":
+                count = self.store.end_sessions_of(user_id)
+                await self.tg.send(user_id, f"Вышел из приложения на всех устройствах ({count}).")
             else:
-                await self.tg.send(user_id, views.HELP)
+                await self.tg.send(user_id, views.help_text(self.settings.web_url))
             return
         await self.on_text(user_id, text)
 
@@ -132,17 +139,13 @@ class Bot:
 
     async def parse(self, user_id: int, text: str, now: int, task_for_when: str | None = None) -> Result | None:
         """The AI's reading of a message, or None after telling the person why not."""
-        day = datetime.datetime.fromtimestamp(now, self.tz).date().isoformat()
-        if self.store.ai_requests(user_id, day) >= self.settings.ai_daily_per_user:
-            await self.tg.send(user_id, "На сегодня лимит разборов исчерпан, завтра снова заработает.")
-            return None
         try:
-            result = await self.parser.parse(text, self.tz, now, task_for_when)
+            return await read_message(self.store, self.parser, self.settings, user_id, text, now, task_for_when)
+        except LimitReached:
+            await self.tg.send(user_id, views.LIMIT_REACHED)
         except ParseError:
-            await self.tg.send(user_id, "Не получилось разобрать, попробуй ещё раз через минуту.")
-            return None
-        self.store.add_ai_usage(user_id, day, result.input_tokens, result.output_tokens)
-        return result
+            await self.tg.send(user_id, views.PARSE_FAILED)
+        return None
 
     async def ask_when(self, user_id: int, task: Task, now: int) -> None:
         self.waiting[user_id] = Waiting(task.id, now + WHEN_WAIT_SECONDS)
@@ -166,6 +169,9 @@ class Bot:
         message = query.get("message")
         action, _, rest = (query.get("data") or "").partition(":")
         task_id, _, arg = rest.partition(":")
+        if action in ("login", "nologin") and user_id in self.settings.allowed and message:
+            await self.on_login(query["id"], user_id, action == "login", rest, message)
+            return
         if user_id not in self.settings.allowed or not message or not task_id.isdigit():
             await self.tg.answer(query["id"])
             return
@@ -185,16 +191,13 @@ class Bot:
             return
 
         if action in ("done", "del"):
-            status, view, note = (DONE, views.done, "Готово 👍") if action == "done" else (CANCELLED, views.deleted, "Удалено")
-            self.store.finish(task.id, status, now)
-            await self.tg.answer(query["id"], note)
+            status = DONE if action == "done" else CANCELLED
+            await close_task(self.store, self.tg, task, status, now, skip_msg=message_id)
+            await self.tg.answer(query["id"], "Готово 👍" if status == DONE else "Удалено")
             if from_list:
                 await self.redraw_list(user_id, chat_id, message_id)
             else:
-                await self.tg.edit(chat_id, message_id, view(task))
-            # The live reminder elsewhere in the chat loses its buttons too.
-            if task.msg_id and task.msg_id != message_id:
-                await self.tg.edit(task.assignee_id, task.msg_id, view(task))
+                await self.tg.edit(chat_id, message_id, closed_view(status)(task))
         elif action in ("snz", "tmr"):
             if action == "tmr":
                 until = same_time_tomorrow(now, self.tz)
@@ -236,6 +239,18 @@ class Bot:
         if updated:
             text, buttons = views.planned(updated, self.tz, now)
             await self.tg.edit(chat_id, message_id, text, buttons)
+
+    async def on_login(self, query_id: str, user_id: int, confirmed: bool, code: str, message: dict) -> None:
+        chat_id, message_id = message["chat"]["id"], message["message_id"]
+        if not confirmed:
+            await self.tg.answer(query_id)
+            await self.tg.edit(chat_id, message_id, "Вход отменён.")
+        elif self.store.confirm_login(code, user_id, self.now()):
+            await self.tg.answer(query_id, "Готово")
+            await self.tg.edit(chat_id, message_id, "✅ Вход подтверждён, вернись в приложение.")
+        else:
+            await self.tg.answer(query_id)
+            await self.tg.edit(chat_id, message_id, "Ссылка для входа устарела, нажми «Войти» в приложении ещё раз.")
 
     async def redraw_list(self, user_id: int, chat_id: int, message_id: int) -> None:
         text, buttons = views.task_list(self.store.open_for(user_id), self.tz, self.now())

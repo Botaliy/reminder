@@ -27,6 +27,13 @@ class Settings(BaseSettings):
 
     data_dir: Path = Path("data")
 
+    # The web app: its public https address (the bot's menu button opens it as a
+    # Mini App); empty = no menu button. The port it listens on inside docker.
+    web_url: str = ""
+    web_port: int = 8080
+    # Secure cookies need https; false only for trying it out on localhost.
+    cookie_secure: bool = True
+
     @cached_property
     def allowed(self) -> dict[int, str]:
         """Telegram id -> name."""

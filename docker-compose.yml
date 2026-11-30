@@ -6,7 +6,7 @@ services:
     volumes:
       - ./data:/app/data
     # The VPS has 1 GB and no swap, shared with expense-tracker, tg-assistant
-    # and greek-cards. One Python process with aiohttp and the anthropic SDK.
+    # and greek-cards. One Python process: bot, scheduler and web server.
     mem_limit: 150m
     # The docker default keeps logs forever.
     logging:
@@ -14,5 +14,19 @@ services:
       options:
         max-size: 10m
         max-file: "3"
-    # No ports: the bot polls Telegram itself. The web app (next stage) will
-    # sit behind expense-tracker's nginx, like tg-assistant's Mini App.
+    # No published ports. The web app listens on 8080 inside docker only:
+    # expense-tracker's nginx serves it over HTTPS, reaching this container as
+    # "reminders" on expense-tracker's network (like tg-assistant).
+    expose:
+      - "8080"
+    networks:
+      default:
+      web:
+        aliases:
+          - reminders
+
+networks:
+  web:
+    # Created by expense-tracker's compose project: deploy that one first.
+    name: expense-tracker_default
+    external: true

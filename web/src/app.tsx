@@ -1,0 +1,295 @@
+import { useEffect, useRef, useState } from "preact/hooks";
+import { api, ApiError, type Task } from "./api";
+import { fromInput, quickPicks, showDue, toInput } from "./format";
+import {
+  addTask, closeTask, doneTasks, editing, groups, logout, me, now, offline, openTasks, reopenTask,
+  saveTask, showTab, start, tab, toast,
+} from "./state";
+import { tgInitData } from "./telegram";
+
+export function App() {
+  if (me.value === undefined) return <div class="splash" />;
+  if (me.value === null) return <Login />;
+  return <Main />;
+}
+
+// --- login -----------------------------------------------------------------
+
+function Login() {
+  const [link, setLink] = useState<{ code: string; url: string } | null>(null);
+  const [waiting, setWaiting] = useState(false);
+  const [problem, setProblem] = useState("");
+
+  async function newCode() {
+    try {
+      const { code, link: url } = await api<{ code: string; link: string }>("POST", "login");
+      setLink({ code, url });
+      setProblem("");
+    } catch (error) {
+      setProblem(error instanceof Error ? error.message : "Не получилось");
+    }
+  }
+
+  useEffect(() => {
+    void newCode();
+  }, []);
+
+  // After the tap, ask every 2 seconds whether the bot got a "yes".
+  useEffect(() => {
+    if (!waiting || !link) return;
+    const timer = setInterval(async () => {
+      try {
+        const { state } = await api<{ state: string }>("GET", `login/${link.code}`);
+        if (state === "ok") {
+          clearInterval(timer);
+          await start();
+        }
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 410) {
+          clearInterval(timer);
+          setWaiting(false);
+          await newCode();
+        }
+      }
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [waiting, link]);
+
+  return (
+    <div class="login">
+      <img class="login-icon" src="./icon.svg" alt="" width={88} height={88} />
+      <h1>Напоминания</h1>
+      <p class="muted">Записать, не забыть, получить напоминание вовремя.</p>
+      {tgInitData() ? (
+        <p class="problem">Тебя нет в списке пользователей этого бота.</p>
+      ) : (
+        <>
+          <a
+            class={`button primary big ${link ? "" : "disabled"}`}
+            href={link?.url}
+            target="_blank"
+            rel="noopener"
+            onClick={() => setWaiting(true)}
+          >
+            Войти через Telegram
+          </a>
+          <p class="muted small">
+            {waiting
+              ? "Жду подтверждения в Telegram — нажми там «✅ Войти» и возвращайся сюда."
+              : "Откроется бот и спросит, ты ли это."}
+          </p>
+        </>
+      )}
+      {problem && <p class="problem">{problem}</p>}
+    </div>
+  );
+}
+
+// --- the app ---------------------------------------------------------------
+
+function Main() {
+  // Back from Telegram or another app: the bot may have changed things.
+  useEffect(() => {
+    const onVisible = () => document.visibilityState === "visible" && void showTab(tab.value);
+    document.addEventListener("visibilitychange", onVisible);
+    const timer = setInterval(() => document.visibilityState === "visible" && void showTab(tab.value), 60_000);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      clearInterval(timer);
+    };
+  }, []);
+
+  return (
+    <div class="app">
+      <header class="top">
+        <h1>Напоминания</h1>
+        {!tgInitData() && me.value?.id !== 0 && (
+          <button class="link muted" onClick={() => confirm("Выйти из приложения на этом устройстве?") && logout()}>
+            Выйти
+          </button>
+        )}
+      </header>
+      {offline.value && <div class="offline">Нет связи — показываю, что было в прошлый раз</div>}
+      <nav class="tabs">
+        <button class={tab.value === "open" ? "active" : ""} onClick={() => showTab("open")}>
+          Активные{openTasks.value.length > 0 && <span class="count">{openTasks.value.length}</span>}
+        </button>
+        <button class={tab.value === "done" ? "active" : ""} onClick={() => showTab("done")}>
+          Сделано
+        </button>
+      </nav>
+      <main>{tab.value === "open" ? <OpenList /> : <DoneList />}</main>
+      {tab.value === "open" && <AddBar />}
+      {editing.value && <EditSheet key={editing.value.task.id} task={editing.value.task} askWhen={editing.value.askWhen} />}
+      {toast.value && (
+        <div class="toast" role="status">
+          <span>{toast.value.text}</span>
+          {toast.value.undo && (
+            <button class="link" onClick={toast.value.undo}>
+              Отменить
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function OpenList() {
+  if (openTasks.value.length === 0) {
+    return (
+      <div class="empty">
+        <p>Пока ничего не запланировано.</p>
+        <p class="muted">
+          Напиши внизу, например: <i>завтра в 10 позвонить в банк</i>
+        </p>
+      </div>
+    );
+  }
+  return (
+    <>
+      {groups.value.map((group) => (
+        <section key={group.title}>
+          <h2 class={group.tone === "alert" ? "alert" : ""}>{group.title}</h2>
+          <ul class="tasks">
+            {group.tasks.map((task) => (
+              <TaskRow key={task.id} task={task} />
+            ))}
+          </ul>
+        </section>
+      ))}
+    </>
+  );
+}
+
+function TaskRow({ task }: { task: Task }) {
+  const overdue = task.due_at !== null && task.due_at <= now.value;
+  return (
+    <li class="task">
+      <button class="check" aria-label="Готово" onClick={() => closeTask(task, "done")} />
+      <button class="body" onClick={() => (editing.value = { task, askWhen: false })}>
+        <span class="text">{task.text}</span>
+        <span class={`when ${overdue ? "alert" : ""}`}>
+          {task.due_at === null ? "без времени" : showDue(task.due_at, now.value)}
+          {overdue && task.nags > 0 && " · напоминаю"}
+        </span>
+      </button>
+    </li>
+  );
+}
+
+function DoneList() {
+  if (doneTasks.value.length === 0) return <div class="empty muted">Здесь появится то, что сделано.</div>;
+  return (
+    <ul class="tasks">
+      {doneTasks.value.map((task) => (
+        <li class="task done" key={task.id}>
+          <span class="check checked" />
+          <span class="body">
+            <span class="text">{task.text}</span>
+            {task.done_at && <span class="when">{showDue(task.done_at, now.value)}</span>}
+          </span>
+          <button class="link" onClick={() => reopenTask(task)}>
+            Вернуть
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function AddBar() {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function submit(event: Event) {
+    event.preventDefault();
+    const value = text.trim();
+    if (!value || busy) return;
+    setBusy(true);
+    if (await addTask(value)) setText("");
+    setBusy(false);
+  }
+
+  return (
+    <form class="add" onSubmit={submit}>
+      <input
+        value={text}
+        onInput={(e) => setText(e.currentTarget.value)}
+        placeholder="Что и когда напомнить?"
+        enterKeyHint="send"
+        maxLength={500}
+        disabled={busy}
+        aria-label="Новая задача"
+      />
+      <button class="send" type="submit" disabled={busy || !text.trim()} aria-label="Добавить">
+        {busy ? <span class="spinner" /> : "↑"}
+      </button>
+    </form>
+  );
+}
+
+function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
+  const [text, setText] = useState(task.text);
+  const [due, setDue] = useState<number | null>(task.due_at);
+  const [busy, setBusy] = useState(false);
+  const dialog = useRef<HTMLDivElement>(null);
+  const close = () => (editing.value = null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && close();
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, []);
+
+  async function save(dueAt: number | null = due) {
+    if (!text.trim()) return;
+    setBusy(true);
+    const changes: { text?: string; due_at?: number | null } = {};
+    if (text.trim() !== task.text) changes.text = text.trim();
+    if (dueAt !== task.due_at) changes.due_at = dueAt;
+    if (Object.keys(changes).length === 0 || (await saveTask(task, changes))) close();
+    setBusy(false);
+  }
+
+  return (
+    <div class="sheet-backdrop" onClick={(e) => e.target === e.currentTarget && close()}>
+      <div class="sheet" role="dialog" aria-modal="true" ref={dialog}>
+        <div class="sheet-head">
+          <h2>{askWhen ? "Когда напомнить?" : "Задача"}</h2>
+          <button class="link muted" onClick={close}>
+            Закрыть
+          </button>
+        </div>
+        <textarea value={text} onInput={(e) => setText(e.currentTarget.value)} rows={2} maxLength={300} />
+        <div class="chips">
+          {quickPicks(now.value).map((pick) => (
+            <button key={pick.label} class={`chip ${due === pick.ts ? "on" : ""}`} onClick={() => save(pick.ts)} disabled={busy}>
+              {pick.label}
+            </button>
+          ))}
+          <button class={`chip ${due === null ? "on" : ""}`} onClick={() => save(null)} disabled={busy}>
+            Без времени
+          </button>
+        </div>
+        <label class="field">
+          <span class="muted small">Или точное время</span>
+          <input
+            type="datetime-local"
+            value={due === null ? "" : toInput(due)}
+            min={toInput(now.value)}
+            onInput={(e) => setDue(fromInput(e.currentTarget.value))}
+          />
+        </label>
+        <div class="sheet-actions">
+          <button class="button danger" onClick={() => (close(), closeTask(task, "delete"))} disabled={busy}>
+            Удалить
+          </button>
+          <button class="button primary" onClick={() => save()} disabled={busy || !text.trim()}>
+            Сохранить
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

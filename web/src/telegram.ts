@@ -1,0 +1,45 @@
+// Inside Telegram the page is a Mini App: Telegram's script gives initData
+// (who's asking, signed by Telegram) and the theme. In a browser it isn't
+// loaded at all, so the PWA works offline and talks to no one but us.
+
+export type TgWebApp = {
+  initData: string;
+  colorScheme: "light" | "dark";
+  themeParams: Record<string, string>;
+  ready(): void;
+  expand(): void;
+  onEvent(event: string, callback: () => void): void;
+  HapticFeedback?: { notificationOccurred(type: "success" | "warning" | "error"): void };
+};
+
+declare global {
+  interface Window {
+    Telegram?: { WebApp: TgWebApp };
+  }
+}
+
+const launchedFromTelegram =
+  location.hash.includes("tgWebAppData") || sessionStorage.getItem("__telegram__initParams") !== null;
+
+export async function loadTelegram(): Promise<TgWebApp | null> {
+  if (!launchedFromTelegram) return null;
+  await new Promise<void>((resolve) => {
+    const script = document.createElement("script");
+    script.src = "https://telegram.org/js/telegram-web-app.js";
+    script.onload = script.onerror = () => resolve();
+    document.head.append(script);
+  });
+  const tg = window.Telegram?.WebApp;
+  if (!tg?.initData) return null;
+  tg.ready();
+  tg.expand();
+  return tg;
+}
+
+export function tgInitData(): string {
+  return window.Telegram?.WebApp?.initData ?? "";
+}
+
+export function haptic(type: "success" | "warning" | "error"): void {
+  window.Telegram?.WebApp?.HapticFeedback?.notificationOccurred(type);
+}

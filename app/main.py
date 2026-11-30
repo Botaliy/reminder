@@ -7,6 +7,7 @@ import signal
 
 import aiohttp
 import anthropic
+from aiohttp import web
 
 from app.bot import Bot
 from app.config import Settings
@@ -14,6 +15,7 @@ from app.db import Store
 from app.parse import Parser
 from app.scheduler import Scheduler
 from app.telegram import Telegram, TelegramError
+from app.web import build_app
 
 log = logging.getLogger("reminders")
 
@@ -37,13 +39,15 @@ async def main() -> None:
 
     async with aiohttp.ClientSession() as session:
         tg = Telegram(session, settings.bot_token)
-        try:
-            await tg.call("setMyCommands", commands=COMMANDS)
-        except TelegramError as e:
-            log.warning("setMyCommands failed: %s", e)
+        bot_username = (await tg.call("getMe"))["username"]
+        await setup_bot(tg, settings)
 
-        bot = Bot(tg, store, Parser(api, settings.ai_model), settings)
+        parser = Parser(api, settings.ai_model)
+        bot = Bot(tg, store, parser, settings)
         scheduler = Scheduler(store, tg, settings)
+        runner = web.AppRunner(build_app(store, parser, tg, settings, bot_username), access_log=None)
+        await runner.setup()
+        await web.TCPSite(runner, "0.0.0.0", settings.web_port).start()
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -55,7 +59,21 @@ async def main() -> None:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await runner.cleanup()
     await api.close()
+
+
+async def setup_bot(tg: Telegram, settings: Settings) -> None:
+    """The command list, and the menu button that opens the web app."""
+    try:
+        await tg.call("setMyCommands", commands=COMMANDS)
+        if settings.web_url:
+            button = {"type": "web_app", "text": "Задачи", "web_app": {"url": settings.web_url}}
+        else:
+            button = {"type": "commands"}
+        await tg.call("setChatMenuButton", menu_button=button)
+    except TelegramError as e:
+        log.warning("Bot setup failed: %s", e)
 
 
 if __name__ == "__main__":

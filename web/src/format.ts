@@ -1,0 +1,60 @@
+// Times on the page are in the device's own time zone; the server keeps unix seconds.
+
+const WEEKDAYS = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
+const MONTHS = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
+
+export const EVENING_HOUR = 19;
+export const MORNING_HOUR = 9;
+
+const date = (ts: number) => new Date(ts * 1000);
+const pad = (n: number) => String(n).padStart(2, "0");
+
+/** Whole calendar days from now's date to ts's date. */
+export function dayDiff(ts: number, now: number): number {
+  const a = date(now);
+  const b = date(ts);
+  const start = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  return Math.round((start(b) - start(a)) / 86_400_000);
+}
+
+export function clock(ts: number): string {
+  const d = date(ts);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** "сегодня, 10:00", "завтра, 10:00", "пт, 4 дек, 10:00", "4 янв 2027, 10:00". */
+export function showDue(ts: number, now: number): string {
+  const days = dayDiff(ts, now);
+  if (days === 0) return `сегодня, ${clock(ts)}`;
+  if (days === 1) return `завтра, ${clock(ts)}`;
+  if (days === -1) return `вчера, ${clock(ts)}`;
+  const d = date(ts);
+  let day = `${d.getDate()} ${MONTHS[d.getMonth()]}`;
+  if (d.getFullYear() !== date(now).getFullYear()) day += ` ${d.getFullYear()}`;
+  if (days > 1 && days < 7) day = `${WEEKDAYS[d.getDay()]}, ${day}`;
+  return `${day}, ${clock(ts)}`;
+}
+
+export function atHour(now: number, hour: number, days = 0): number {
+  const d = date(now);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + days, hour).getTime() / 1000;
+}
+
+export function quickPicks(now: number): { label: string; ts: number }[] {
+  const picks = [{ label: "Через час", ts: now + 3600 }];
+  const evening = atHour(now, EVENING_HOUR);
+  if (evening - now > 3600) picks.push({ label: `Вечером, ${EVENING_HOUR}:00`, ts: evening });
+  picks.push({ label: `Завтра в ${MORNING_HOUR}:00`, ts: atHour(now, MORNING_HOUR, 1) });
+  return picks;
+}
+
+/** For <input type="datetime-local">. */
+export function toInput(ts: number): string {
+  const d = date(ts);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${clock(ts)}`;
+}
+
+export function fromInput(value: string): number | null {
+  const ms = new Date(value).getTime();
+  return Number.isNaN(ms) ? null : Math.floor(ms / 1000);
+}

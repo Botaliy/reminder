@@ -17,6 +17,22 @@ HELP = (
     "В нужное время придёт напоминание и будет повторяться, пока не нажмёшь «✅ Готово».\n\n"
     "/list — что сейчас запланировано"
 )
+LIMIT_REACHED = "На сегодня лимит разборов исчерпан, завтра снова заработает."
+PARSE_FAILED = "Не получилось разобрать, попробуй ещё раз через минуту."
+LOGIN_QUESTION = (
+    "Войти в приложение «Напоминания» на устройстве, где ты только что нажал «Войти через Telegram»?\n\n"
+    "Если это был не ты — нажми «Отмена»."
+)
+
+
+def help_text(web_url: str) -> str:
+    if not web_url:
+        return HELP
+    return HELP + f"\n\nПриложение: {esc(web_url)}\n/logout — выйти из приложения на всех устройствах"
+
+
+def login_buttons(code: str) -> Buttons:
+    return [[("✅ Войти", f"login:{code}"), ("Отмена", f"nologin:{code}")]]
 
 
 def reminder(task: Task) -> tuple[str, Buttons]:

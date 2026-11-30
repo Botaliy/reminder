@@ -7,6 +7,8 @@ the gap between reading a task and writing it back while a message is being
 sent; the writes that matter check the state they expect (see sent()).
 """
 
+import hashlib
+import secrets
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,7 +40,30 @@ CREATE TABLE IF NOT EXISTS ai_usage (
     output_tokens INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, day)
 );
+
+-- The web app's logins: the page gets a code, the person confirms it in the
+-- bot, the page trades it for a session. Only hashes of tokens are kept.
+CREATE TABLE IF NOT EXISTS logins (
+    code_hash  TEXT    PRIMARY KEY,
+    user_id    INTEGER,                     -- NULL until confirmed in the bot
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT    PRIMARY KEY,
+    user_id    INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
 """
+
+LOGIN_SECONDS = 10 * 60
+SESSION_SECONDS = 180 * 24 * 3600
+# Pending logins are created without signing in: a cap, so nobody can fill the table.
+MAX_PENDING_LOGINS = 100
+
+
+def _hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
 
 
 @dataclass
@@ -135,6 +160,80 @@ class Store:
             (status, now, task_id, OPEN),
         )
         return cur.rowcount > 0
+
+    def done_for(self, user_id: int, limit: int = 50) -> list[Task]:
+        """Finished tasks, latest first."""
+        rows = self.db.execute(
+            "SELECT * FROM tasks WHERE assignee_id = ? AND status = ? ORDER BY done_at DESC, id DESC LIMIT ?",
+            (user_id, DONE, limit),
+        )
+        return [self._task(r) for r in rows]
+
+    def set_text(self, task_id: int, text: str) -> bool:
+        cur = self.db.execute("UPDATE tasks SET text = ? WHERE id = ? AND status = ?", (text, task_id, OPEN))
+        return cur.rowcount > 0
+
+    def reopen(self, task_id: int, now: int) -> bool:
+        """Undo "done" or "delete": reminders come back if its time is still ahead."""
+        cur = self.db.execute(
+            """UPDATE tasks SET status = ?, done_at = NULL, nags = 0,
+                   next_at = CASE WHEN due_at > ? THEN due_at END
+               WHERE id = ? AND status != ?""",
+            (OPEN, now, task_id, OPEN),
+        )
+        return cur.rowcount > 0
+
+    # --- web logins -------------------------------------------------------
+
+    def new_login(self, now: int) -> str | None:
+        """A code for the page to show; None if too many are pending."""
+        self.db.execute("DELETE FROM logins WHERE expires_at <= ?", (now,))
+        if self.db.execute("SELECT COUNT(*) FROM logins").fetchone()[0] >= MAX_PENDING_LOGINS:
+            return None
+        code = secrets.token_urlsafe(16)
+        self.db.execute("INSERT INTO logins (code_hash, expires_at) VALUES (?, ?)", (_hash(code), now + LOGIN_SECONDS))
+        return code
+
+    def confirm_login(self, code: str, user_id: int, now: int) -> bool:
+        cur = self.db.execute(
+            "UPDATE logins SET user_id = ? WHERE code_hash = ? AND user_id IS NULL AND expires_at > ?",
+            (user_id, _hash(code), now),
+        )
+        return cur.rowcount > 0
+
+    def login_state(self, code: str, now: int) -> str:
+        """"pending", "gone" (expired or unknown) or a new session token."""
+        row = self.db.execute(
+            "SELECT user_id, expires_at FROM logins WHERE code_hash = ?", (_hash(code),)
+        ).fetchone()
+        if row is None or row["expires_at"] <= now:
+            return "gone"
+        if row["user_id"] is None:
+            return "pending"
+        # One code, one session: deleted before the session exists.
+        cur = self.db.execute("DELETE FROM logins WHERE code_hash = ? AND user_id IS NOT NULL", (_hash(code),))
+        if cur.rowcount == 0:
+            return "gone"
+        token = secrets.token_urlsafe(32)
+        self.db.execute(
+            "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+            (_hash(token), row["user_id"], now, now + SESSION_SECONDS),
+        )
+        return token
+
+    def session_user(self, token: str, now: int) -> int | None:
+        row = self.db.execute(
+            "SELECT user_id FROM sessions WHERE token_hash = ? AND expires_at > ?", (_hash(token), now)
+        ).fetchone()
+        return row[0] if row else None
+
+    def end_session(self, token: str) -> None:
+        self.db.execute("DELETE FROM sessions WHERE token_hash = ?", (_hash(token),))
+
+    def end_sessions_of(self, user_id: int) -> int:
+        return self.db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,)).rowcount
+
+    # --- AI usage ---------------------------------------------------------
 
     def ai_requests(self, user_id: int, day: str) -> int:
         row = self.db.execute(

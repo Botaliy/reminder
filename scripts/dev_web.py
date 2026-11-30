@@ -1,0 +1,73 @@
+"""The web app on localhost with made-up tasks: no Telegram, no AI, no .env.
+
+    uv run python scripts/dev_web.py      # then open the printed link (PORT=... to change 8790)
+
+A phrase with "завтра" becomes tomorrow 10:00, "через час" an hour from now,
+anything else a task without a time. Nothing is saved.
+"""
+
+import asyncio
+import os
+import re
+import time
+
+from aiohttp import web
+
+from app.config import Settings
+from app.db import Store
+from app.parse import Result
+from app.times import at_hour
+from app.web import build_app
+
+ME = 1
+
+
+class FakeParser:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+
+    async def parse(self, message, tz, now, task_for_when=None):
+        text = re.sub(r"\b(завтра|через час|в \d+)\b", "", message).strip() or message
+        due = None
+        if "завтра" in message:
+            due = at_hour(now, tz, 10, days=1)
+        elif "через час" in message:
+            due = now + 3600
+        return Result(is_task=True, text=text, due_at=due)
+
+
+class FakeTelegram:
+    async def edit(self, *args, **kwargs):
+        pass
+
+
+async def main() -> None:
+    settings = Settings(bot_token="dev", anthropic_api_key="dev", users=f"{ME}:Я", cookie_secure=False, _env_file=None)
+    store = Store(":memory:")
+    now = int(time.time())
+    tz = settings.tz
+    store.add(ME, ME, "Позвонить в банк насчёт карты", now - 1800, now - 86400)
+    store.sent(1, now - 1800, 0, now + 600)
+    store.add(ME, ME, "Забрать посылку на почте", at_hour(now, tz, 19), now)
+    store.add(ME, ME, "Оплатить интернет", at_hour(now, tz, 10, days=1), now)
+    store.add(ME, ME, "Записаться к стоматологу", at_hour(now, tz, 9, days=4), now)
+    store.add(ME, ME, "Купить фильтр для воды", None, now)
+    done = store.add(ME, ME, "Вынести мусор", None, now - 7200)
+    store.finish(done.id, "done", now - 3600)
+
+    code = store.new_login(now)
+    assert code
+    store.confirm_login(code, ME, now)
+    token = store.login_state(code, now)
+
+    app = build_app(store, FakeParser(settings), FakeTelegram(), settings, "dev_bot")  # type: ignore[arg-type]
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", "8790"))
+    await web.TCPSite(runner, "127.0.0.1", port).start()
+    print(f"http://localhost:{port}/  — session cookie: {token}", flush=True)
+    await asyncio.Event().wait()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

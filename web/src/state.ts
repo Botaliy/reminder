@@ -1,0 +1,170 @@
+import { computed, signal } from "@preact/signals";
+import { api, ApiError, type Me, type Task } from "./api";
+import { haptic } from "./telegram";
+
+const SNAPSHOT_KEY = "reminders:tasks";
+
+/** undefined: still finding out; null: needs to log in. */
+export const me = signal<Me | null | undefined>(undefined);
+export const openTasks = signal<Task[]>(loadSnapshot());
+export const doneTasks = signal<Task[]>([]);
+export const tab = signal<"open" | "done">("open");
+export const editing = signal<{ task: Task; askWhen: boolean } | null>(null);
+export const offline = signal(false);
+export const now = signal(nowSeconds());
+export const toast = signal<{ text: string; undo?: () => void } | null>(null);
+
+setInterval(() => (now.value = nowSeconds()), 20_000);
+
+export function nowSeconds(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+function loadSnapshot(): Task[] {
+  try {
+    return JSON.parse(localStorage.getItem(SNAPSHOT_KEY) ?? "[]");
+  } catch {
+    return [];
+  }
+}
+
+function setOpen(tasks: Task[]): void {
+  const sorted = [...tasks].sort(
+    (a, b) => (a.due_at === null ? 1 : 0) - (b.due_at === null ? 1 : 0) || (a.due_at ?? 0) - (b.due_at ?? 0) || a.id - b.id,
+  );
+  openTasks.value = sorted;
+  localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(sorted));
+}
+
+export const groups = computed(() => {
+  const t = now.value;
+  const day = (ts: number) => {
+    const d = new Date(ts * 1000);
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  };
+  const today = day(t);
+  const result: { title: string; tone?: "alert"; tasks: Task[] }[] = [
+    { title: "Напоминаю", tone: "alert", tasks: [] },
+    { title: "Сегодня", tasks: [] },
+    { title: "Завтра", tasks: [] },
+    { title: "Позже", tasks: [] },
+    { title: "Без времени", tasks: [] },
+  ];
+  for (const task of openTasks.value) {
+    if (task.due_at === null) result[4].tasks.push(task);
+    else if (task.due_at <= t) result[0].tasks.push(task);
+    else if (day(task.due_at) === today) result[1].tasks.push(task);
+    else if (day(task.due_at) - today <= 86_400_000 * 1.5) result[2].tasks.push(task);
+    else result[3].tasks.push(task);
+  }
+  return result.filter((g) => g.tasks.length > 0);
+});
+
+let toastTimer: number | undefined;
+
+export function showToast(text: string, undo?: () => void): void {
+  clearTimeout(toastTimer);
+  toast.value = { text, undo };
+  toastTimer = window.setTimeout(() => (toast.value = null), undo ? 5000 : 3000);
+}
+
+function failed(error: unknown): void {
+  if (error instanceof ApiError && error.status === 401) {
+    me.value = null;
+    return;
+  }
+  if (error instanceof ApiError && error.status === 0) offline.value = true;
+  haptic("error");
+  showToast(error instanceof Error ? error.message : "Что-то пошло не так");
+}
+
+export async function start(): Promise<void> {
+  try {
+    me.value = await api<Me>("GET", "me");
+    await refresh();
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 401) me.value = null;
+    else if (error instanceof ApiError && error.status === 0) {
+      // Offline at launch: show the last known tasks rather than a login screen.
+      offline.value = true;
+      me.value = { id: 0, name: "", bot: "" };
+    } else failed(error);
+  }
+}
+
+export async function refresh(): Promise<void> {
+  try {
+    const open = await api<{ tasks: Task[] }>("GET", "tasks");
+    setOpen(open.tasks);
+    if (tab.value === "done") {
+      doneTasks.value = (await api<{ tasks: Task[] }>("GET", "tasks?status=done")).tasks;
+    }
+    offline.value = false;
+  } catch (error) {
+    failed(error);
+  }
+}
+
+/** Free text, read by the AI on the server. True if it became a task. */
+export async function addTask(text: string): Promise<boolean> {
+  try {
+    const { task } = await api<{ task: Task }>("POST", "tasks", { text });
+    setOpen([...openTasks.value, task]);
+    haptic("success");
+    if (task.due_at === null) editing.value = { task, askWhen: true };
+    return true;
+  } catch (error) {
+    failed(error);
+    return false;
+  }
+}
+
+export async function saveTask(task: Task, changes: { text?: string; due_at?: number | null }): Promise<boolean> {
+  try {
+    const { task: saved } = await api<{ task: Task }>("PATCH", `tasks/${task.id}`, changes);
+    setOpen(openTasks.value.map((t) => (t.id === saved.id ? saved : t)));
+    return true;
+  } catch (error) {
+    failed(error);
+    return false;
+  }
+}
+
+export async function closeTask(task: Task, how: "done" | "delete"): Promise<void> {
+  // Gone from the list at once; back if the server says no.
+  setOpen(openTasks.value.filter((t) => t.id !== task.id));
+  try {
+    await api("POST", `tasks/${task.id}/${how}`);
+    haptic("success");
+    showToast(how === "done" ? "Готово" : "Удалено", () => reopenTask(task));
+  } catch (error) {
+    setOpen([...openTasks.value, task]);
+    failed(error);
+  }
+}
+
+export async function reopenTask(task: Task): Promise<void> {
+  toast.value = null;
+  try {
+    const { task: reopened } = await api<{ task: Task }>("POST", `tasks/${task.id}/reopen`);
+    setOpen([...openTasks.value.filter((t) => t.id !== task.id), reopened]);
+    doneTasks.value = doneTasks.value.filter((t) => t.id !== task.id);
+  } catch (error) {
+    failed(error);
+  }
+}
+
+export async function showTab(which: "open" | "done"): Promise<void> {
+  tab.value = which;
+  await refresh();
+}
+
+export async function logout(): Promise<void> {
+  try {
+    await api("POST", "logout");
+  } finally {
+    localStorage.removeItem(SNAPSHOT_KEY);
+    openTasks.value = [];
+    me.value = null;
+  }
+}
