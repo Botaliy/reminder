@@ -168,7 +168,15 @@ export async function refresh(quiet = false): Promise<void> {
 /** Free text, read by the AI on the server. True if it became a task. */
 export async function addTask(text: string): Promise<boolean> {
   try {
-    const { task, note } = await api<{ task: Task; note?: string }>("POST", "tasks", { text });
+    const response = await api<{ task?: Task; note?: string; command?: { answer: string; token: string | null } }>(
+      "POST", "tasks", { text },
+    );
+    if (response.command) {
+      // "перенеси всё рабочее на понедельник": an answer, maybe a plan to confirm.
+      commandAnswer.value = response.command;
+      return true;
+    }
+    const { task, note } = response as { task: Task; note?: string };
     setOpen([...openTasks.value, task]);
     haptic("success");
     // How the AI read it, so a wrong time is noticed right away.
@@ -219,6 +227,19 @@ export function search(text: string): void {
 }
 
 export const managingLists = signal(false);
+/** The AI's answer to a command, with a token when there's a plan to confirm. */
+export const commandAnswer = signal<{ answer: string; token: string | null } | null>(null);
+
+export async function runPlan(token: string): Promise<void> {
+  commandAnswer.value = null;
+  try {
+    const { answer } = await api<{ answer: string }>("POST", `commands/${token}`);
+    showToast(answer);
+    await refresh(true);
+  } catch (error) {
+    failed(error);
+  }
+}
 
 export async function shareList(list: List, userId: number, on: boolean): Promise<void> {
   try {

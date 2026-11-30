@@ -26,7 +26,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from app import views
-from app.actions import LimitReached, assignee_id, close_task, created, list_id, read_message, tell
+from app.actions import (
+    LimitReached, PendingPlans, apply_steps, assignee_id, close_task, created, list_id, plan_for, read_message, tell,
+)
 from app.config import Settings
 from app.db import CANCELLED, DONE, OPEN, Store, Task
 from app.parse import MAX_TEXT_CHARS, ParseError, Parser
@@ -69,6 +71,8 @@ class Bot:
         self.waiting: dict[int, Waiting] = {}
         # For /health: when getUpdates last worked.
         self.last_ok = int(clock())
+        # Commands waiting for "✅ Сделать".
+        self.plans = PendingPlans()
         # The weekly review in progress: person -> task ids still to show.
         self.reviews: dict[int, list[int]] = {}
         # (chat, message id) of the bot's messages about a task -> its id.
@@ -182,6 +186,9 @@ class Bot:
         except (LimitReached, ParseError) as e:
             await self.save_as_is(user_id, text, now, limit=isinstance(e, LimitReached))
             return
+        if result.command:
+            await self.run_command(user_id, text, now)
+            return
         if not result.is_task:
             await self.tg.send(
                 user_id, "Не понял, что напомнить. Например: <i>завтра в 10 позвонить в банк</i>.",
@@ -219,6 +226,23 @@ class Bot:
             self.store.set_repeat(task.id, result.repeat)
         await self.send_planned(user_id, task.id, now)
         return True
+
+    async def run_command(self, user_id: int, text: str, now: int) -> None:
+        """"перенеси всё рабочее на понедельник": the plan, then "✅ Сделать"."""
+        await self.tg.typing(user_id)
+        try:
+            plan = await plan_for(self.store, self.parser, self.settings, user_id, text, now)
+        except LimitReached:
+            await self.tg.send(user_id, views.LIMIT_REACHED)
+            return
+        except ParseError:
+            await self.tg.send(user_id, views.AI_DOWN)
+            return
+        if not plan.steps:
+            await self.tg.send(user_id, views.esc(plan.answer))
+            return
+        token = self.plans.put(user_id, plan.steps, now)
+        await self.tg.send(user_id, "🤖 " + views.esc(plan.answer), [[("✅ Сделать", f"cmd:{token}:yes"), ("Отмена", f"cmd:{token}:no")]])
 
     async def save_as_is(self, user_id: int, text: str, now: int, limit: bool) -> None:
         """The AI is down or today's budget is spent: keep the text, ask when."""
@@ -282,6 +306,17 @@ class Bot:
         task_id, _, arg = rest.partition(":")
         if action in ("login", "nologin") and user_id in self.settings.allowed and message:
             await self.on_login(query["id"], user_id, action == "login", rest, message)
+            return
+        if action == "cmd" and user_id in self.settings.allowed and message:
+            steps = self.plans.take(task_id, user_id, self.now())
+            await self.tg.answer(query["id"])
+            if arg != "yes":
+                await self.tg.edit(message["chat"]["id"], message["message_id"], "Отменено.")
+            elif steps is None:
+                await self.tg.edit(message["chat"]["id"], message["message_id"], "Этот план устарел — напиши ещё раз.")
+            else:
+                done = await apply_steps(self.store, self.tg, self.settings, user_id, steps, self.now())
+                await self.tg.edit(message["chat"]["id"], message["message_id"], done)
             return
         if action == "rv" and user_id in self.settings.allowed and message:
             await self.on_review(query["id"], user_id, task_id, arg, message)

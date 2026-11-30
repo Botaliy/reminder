@@ -5,13 +5,14 @@ who asked hears it's done)."""
 
 import datetime
 import logging
+import secrets
 
 from app import views
 from app.config import Settings
-from app.db import DONE, Store, Task
-from app.parse import Parser, Result
+from app.db import CANCELLED, DONE, OPEN, Store, Task
+from app.parse import Parser, PlanResult, Result, Step, plan_command
 from app.telegram import Telegram, TelegramError
-from app.times import local, next_occurrence
+from app.times import local, next_occurrence, show
 
 log = logging.getLogger("reminders.actions")
 
@@ -119,3 +120,94 @@ async def close_task(
             await tell(tg, person, views.closed_by(task, who, status))
     return view
 
+
+
+# --- commands about existing tasks --------------------------------------------
+
+MAX_CONTEXT_TASKS = 100
+PLAN_SECONDS = 600
+
+
+def task_line(task: Task, settings: Settings, now: int, list_names: dict[int, str], user_id: int) -> str:
+    """One line of <tasks> for the AI: id | text | when | list | marks."""
+    if task.due_at is not None:
+        when = show(task.due_at, settings.tz, now)
+    else:
+        when = "когда-нибудь" if task.someday else ("в плане на " + task.planned_on if task.planned_on else "без времени")
+    marks = []
+    if task.important:
+        marks.append("важно")
+    if task.repeat:
+        marks.append("повтор")
+    if task.assignee_id != user_id:
+        marks.append("для " + settings.allowed.get(task.assignee_id, "?"))
+    if task.owner_id != user_id:
+        marks.append("от " + settings.allowed.get(task.owner_id, "?"))
+    text = " ".join(task.text.split())
+    return f"{task.id} | {text} | {when} | {list_names.get(task.list_id, '') if task.list_id else ''} | {', '.join(marks)}"
+
+
+async def plan_for(
+    store: Store, parser: Parser, settings: Settings, user_id: int, text: str, now: int,
+) -> PlanResult:
+    """The AI's plan for a command, over the tasks this person can touch.
+    Raises LimitReached or ParseError like read_message."""
+    day = datetime.datetime.fromtimestamp(now, settings.tz).date().isoformat()
+    if store.ai_requests(user_id, day) >= settings.ai_daily_per_user:
+        raise LimitReached
+    tasks = list({t.id: t for t in store.open_for(user_id) + store.open_asked_by(user_id) + store.open_shared(user_id)}.values())
+    tasks = tasks[:MAX_CONTEXT_TASKS]
+    names = store.list_names()
+    lines = [task_line(t, settings, now, names, user_id) for t in tasks]
+    lists = [label for label, _ in list_choices(store, user_id, settings.allowed, now)]
+    result = await plan_command(parser, text, lines, {t.id for t in tasks}, lists, settings.tz, now)
+    store.add_ai_usage(user_id, day, result.input_tokens, result.output_tokens)
+    return result
+
+
+async def apply_steps(store: Store, tg: Telegram, settings: Settings, user_id: int, steps: list[Step], now: int) -> str:
+    """Carries out a confirmed plan; each task is checked again (it may have
+    changed meanwhile). Returns what was done, for the person."""
+    counts: dict[str, int] = {}
+    for step in steps:
+        for task_id in step.task_ids:
+            task = store.get(task_id)
+            if not task or task.status != OPEN or not store.can_touch(user_id, task):
+                continue
+            ok = False
+            if step.kind == "move":
+                ok = store.set_due(task.id, step.due_at)
+            elif step.kind in ("done", "delete"):
+                ok = await close_task(store, tg, settings, task, DONE if step.kind == "done" else CANCELLED, now, by=user_id) is not None
+            elif step.kind == "list":
+                ok = store.set_list(task.id, list_id(store, user_id, step.list_name, settings.allowed))
+            elif step.kind == "star":
+                ok = store.set_fields(task.id, important=1)
+            elif step.kind == "someday":
+                ok = (task.due_at is None or store.set_due(task.id, None)) and store.set_someday(task.id, True)
+            if ok:
+                counts[step.kind] = counts.get(step.kind, 0) + 1
+    labels = {"move": "перенесено", "done": "сделано", "delete": "удалено", "list": "переложено",
+              "star": "отмечено важным", "someday": "в «когда-нибудь»"}
+    done = [f"{labels[k]}: {n}" for k, n in counts.items()]
+    return "✅ Готово — " + ", ".join(done) + "." if done else "Ничего не изменилось: задачи уже другие."
+
+
+class PendingPlans:
+    """Plans waiting for "✅ Сделать": token -> (person, steps, until)."""
+
+    def __init__(self):
+        self.plans: dict[str, tuple[int, list[Step], int]] = {}
+
+    def put(self, user_id: int, steps: list[Step], now: int) -> str:
+        self.plans = {k: v for k, v in self.plans.items() if v[2] > now}
+        token = secrets.token_urlsafe(6)
+        self.plans[token] = (user_id, steps, now + PLAN_SECONDS)
+        return token
+
+    def take(self, token: str, user_id: int, now: int) -> list[Step] | None:
+        plan = self.plans.get(token)
+        if not plan or plan[0] != user_id or plan[2] <= now:
+            return None
+        del self.plans[token]
+        return plan[1]

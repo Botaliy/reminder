@@ -3,7 +3,7 @@ import { api, ApiError, type ChecklistItem, REPEAT_LABELS, type Repeat, type Tas
 import { dayKey, dayTitle, fromInput, quickPicks, showDue, toInput } from "./format";
 import { disablePush, enablePush, pushState, type PushState } from "./push";
 import {
-  addList, addTask, type Changes, closeTask, doneTasks, editing, found, groups, listFilter, logout, managingLists, me,
+  addList, addTask, type Changes, closeTask, commandAnswer, doneTasks, runPlan, editing, found, groups, listFilter, logout, managingLists, me,
   myDay, now, shareList,
   offline, openTasks, query, reopenTask, search, type Tab, week,
   saveTask, showTab, showToast, start, tab, toast,
@@ -160,6 +160,7 @@ function Main() {
       )}
       {tab.value !== "done" && <AddBar />}
       {managingLists.value && <ListsSheet />}
+      {commandAnswer.value && <CommandSheet />}
       {editing.value && <EditSheet key={editing.value.task.id} task={editing.value.task} askWhen={editing.value.askWhen} />}
       {toast.value && (
         <div class="toast" role="status">
@@ -242,6 +243,35 @@ function ListFilter() {
       <button class="chip small" onClick={() => (managingLists.value = true)} aria-label="Настроить списки">
         ⚙︎
       </button>
+    </div>
+  );
+}
+
+/** What the AI made of a command: an answer, or a plan to confirm. */
+function CommandSheet() {
+  const command = commandAnswer.value!;
+  const close = () => (commandAnswer.value = null);
+  return (
+    <div class="sheet-backdrop" onClick={(e) => e.target === e.currentTarget && close()}>
+      <div class="sheet" role="dialog" aria-modal="true">
+        <p class="answer">🤖 {command.answer}</p>
+        <div class="sheet-actions">
+          {command.token ? (
+            <>
+              <button class="button" onClick={close}>
+                Отмена
+              </button>
+              <button class="button primary" onClick={() => runPlan(command.token!)}>
+                ✅ Сделать
+              </button>
+            </>
+          ) : (
+            <button class="button primary" onClick={close}>
+              Понятно
+            </button>
+          )}
+        </div>
+      </div>
     </div>
   );
 }

@@ -28,7 +28,9 @@ from urllib.parse import parse_qsl
 from aiohttp import web
 
 from app import views
-from app.actions import LimitReached, assignee_id, close_task, created, list_id, read_message, tell
+from app.actions import (
+    LimitReached, PendingPlans, apply_steps, assignee_id, close_task, created, list_id, plan_for, read_message, tell,
+)
 from app.config import Settings
 from app.db import CANCELLED, DONE, MAX_CHECKLIST, MAX_ITEM, MAX_NOTES, OPEN, REPEATS, Store, Task
 from app.parse import MAX_TEXT_CHARS, ParseError, Parser
@@ -179,6 +181,7 @@ def build_app(
     # --- login ------------------------------------------------------------
 
     login_attempts: dict[str, list[int]] = {}
+    plans = PendingPlans()
 
     async def login_start(request: web.Request) -> web.Response:
         # nginx in front puts the client's address here; without it, the peer's.
@@ -322,6 +325,16 @@ def build_app(
                 task = store.add(user_id, user_id, text, None, now())
                 note = "Лимит разборов на сегодня исчерпан" if isinstance(e, LimitReached) else "ИИ сейчас не отвечает"
                 return web.json_response({"task": tj(task), "note": f"{note} — записал как есть"}, status=201)
+            if result.command:
+                # Not a new task but something about the existing ones.
+                try:
+                    plan = await plan_for(store, parser, settings, user_id, text, now())
+                except LimitReached:
+                    return error(429, "На сегодня лимит разборов исчерпан")
+                except ParseError:
+                    return error(503, "ИИ сейчас не отвечает, попробуй через минуту")
+                token = plans.put(user_id, plan.steps, now()) if plan.steps else None
+                return web.json_response({"command": {"answer": plan.answer, "token": token}})
             if not result.is_task:
                 return error(422, "Не понял, что напомнить")
             text, due_at, repeat = result.text, result.due_at, result.repeat
@@ -432,6 +445,15 @@ def build_app(
             store.drop_subscription(data["endpoint"], request[USER])
         return web.json_response({"ok": True})
 
+    async def run_plan(request: web.Request) -> web.Response:
+        """The page confirmed a command's plan."""
+        user_id = request[USER]
+        await body(request)
+        steps = plans.take(request.match_info["token"], user_id, now())
+        if steps is None:
+            return error(410, "Этот план устарел — напиши ещё раз")
+        return web.json_response({"answer": await apply_steps(store, tg, settings, user_id, steps, now())})
+
     async def done(request: web.Request) -> web.Response:
         return await finish(request, DONE)
 
@@ -482,6 +504,7 @@ def build_app(
         web.post("/api/tasks/{task_id}/delete", delete),
         web.post("/api/tasks/{task_id}/reopen", reopen),
         web.post("/api/tasks/{task_id}/snooze", snooze),
+        web.post("/api/commands/{token}", run_plan),
         web.post("/api/lists", add_list),
         web.post("/api/lists/{list_id}/share", share_list),
         web.post("/api/push/subscribe", subscribe),
