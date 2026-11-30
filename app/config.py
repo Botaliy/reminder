@@ -1,0 +1,42 @@
+from functools import cached_property
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    # The bot from @BotFather that people write their tasks to.
+    bot_token: str
+    # Who may use the bot: "telegram_id:name,telegram_id:name". Everyone else
+    # is ignored (their id goes to the log, so it's easy to add someone).
+    users: str = ""
+
+    anthropic_api_key: str
+    ai_model: str = "claude-haiku-5-5"
+    # Requests to the AI per person per day: a flood can't run up the bill.
+    ai_daily_per_user: int = 100
+
+    timezone: str = "Europe/Berlin"
+    # Repeated reminders don't come between these hours (local time): one that
+    # falls there waits until quiet_end. A reminder set for 23:30 still comes.
+    quiet_start: int = 23
+    quiet_end: int = 8
+
+    data_dir: Path = Path("data")
+
+    @cached_property
+    def allowed(self) -> dict[int, str]:
+        """Telegram id -> name."""
+        people = {}
+        for item in self.users.split(","):
+            user_id, _, name = item.strip().partition(":")
+            if user_id.strip():
+                people[int(user_id)] = name.strip() or user_id.strip()
+        return people
+
+    @cached_property
+    def tz(self) -> ZoneInfo:
+        return ZoneInfo(self.timezone)

@@ -1,0 +1,18 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+    # The VPS has 1 GB and no swap, shared with expense-tracker, tg-assistant
+    # and greek-cards. One Python process with aiohttp and the anthropic SDK.
+    mem_limit: 150m
+    # The docker default keeps logs forever.
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    # No ports: the bot polls Telegram itself. The web app (next stage) will
+    # sit behind expense-tracker's nginx, like tg-assistant's Mini App.
