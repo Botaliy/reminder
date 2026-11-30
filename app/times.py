@@ -41,6 +41,13 @@ def at_hour(now: int, tz: ZoneInfo, hour: int, days: int = 0) -> int:
     return to_ts(datetime.datetime.combine(day, datetime.time(hour), tz))
 
 
+def next_weekday_at(now: int, tz: ZoneInfo, weekday: int, hour: int) -> int:
+    """The next such weekday (0 = Monday) at hour, after today."""
+    today = local(now, tz).date()
+    days = (weekday - today.weekday()) % 7 or 7
+    return at_hour(now, tz, hour, days=days)
+
+
 def same_time_tomorrow(now: int, tz: ZoneInfo) -> int:
     moment = local(now, tz)
     tomorrow = datetime.datetime.combine(moment.date() + datetime.timedelta(days=1), moment.time(), tz)

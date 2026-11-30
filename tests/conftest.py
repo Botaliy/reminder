@@ -75,13 +75,18 @@ class FakeMessages:
         )
 
 
-def parsed(is_task: bool, text: str, due: str | None, repeat: str | None = None, assignee: str | None = None) -> Parsed:
-    return Parsed(is_task=is_task, text=text, due=due, repeat=repeat, assignee=assignee)  # type: ignore[arg-type]
+def parsed(
+    is_task: bool, text: str, due: str | None, repeat: str | None = None, assignee: str | None = None,
+    list: str | None = None, someday: bool = False,
+) -> Parsed:
+    return Parsed(  # type: ignore[arg-type]
+        is_task=is_task, text=text, due=due, repeat=repeat, assignee=assignee, list=list, someday=someday,
+    )
 
 
 @pytest.fixture
 def settings():
-    return Settings(bot_token="t", anthropic_api_key="k", users=f"{ME}:Я,{WIFE}:Лена", timezone="Europe/Berlin", digest_hour=-1)
+    return Settings(bot_token="t", anthropic_api_key="k", users=f"{ME}:Я,{WIFE}:Лена", timezone="Europe/Berlin", digest_hour=-1, review_hour=-1)
 
 
 @pytest.fixture

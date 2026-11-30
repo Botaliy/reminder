@@ -31,10 +31,21 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at  INTEGER NOT NULL,
     done_at     INTEGER,
     repeat      TEXT,                       -- one of REPEATS; NULL = once
-    repeat_day  INTEGER                     -- monthly: the day it was set for (31 stays 31 after a short month)
+    repeat_day  INTEGER,                    -- monthly: the day it was set for (31 stays 31 after a short month)
+    list_id     INTEGER,                    -- one of the owner's lists; NULL = none
+    someday     INTEGER NOT NULL DEFAULT 0  -- no time on purpose ("когда-нибудь"), not just unsorted
 );
 CREATE INDEX IF NOT EXISTS tasks_due ON tasks (status, next_at);
 CREATE INDEX IF NOT EXISTS tasks_assignee ON tasks (assignee_id, status);
+
+-- Each person's lists ("Работа", "Дом", ...): what a task is about.
+CREATE TABLE IF NOT EXISTS lists (
+    id         INTEGER PRIMARY KEY,
+    owner_id   INTEGER NOT NULL,
+    name       TEXT    NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (owner_id, name COLLATE NOCASE)
+);
 
 CREATE TABLE IF NOT EXISTS ai_usage (
     user_id       INTEGER NOT NULL,
@@ -77,7 +88,18 @@ CREATE TABLE IF NOT EXISTS digests (
 """
 
 # Columns added after the first release: (table, column, definition).
-MIGRATIONS = [("tasks", "repeat", "TEXT"), ("tasks", "repeat_day", "INTEGER")]
+MIGRATIONS = [
+    ("tasks", "repeat", "TEXT"),
+    ("tasks", "repeat_day", "INTEGER"),
+    ("tasks", "list_id", "INTEGER"),
+    ("tasks", "someday", "INTEGER NOT NULL DEFAULT 0"),
+]
+# Everyone starts with these; more can be added from the bot or the app.
+DEFAULT_LISTS = ("Работа", "Дом", "Покупки", "Личное")
+MAX_LISTS = 30
+MAX_LIST_NAME = 40
+# The weekly review also brings up timed tasks this long overdue.
+STALE_SECONDS = 24 * 3600
 MAX_SUBSCRIPTIONS_PER_USER = 10
 
 LOGIN_SECONDS = 10 * 60
@@ -105,6 +127,8 @@ class Task:
     done_at: int | None
     repeat: str | None = None
     repeat_day: int | None = None
+    list_id: int | None = None
+    someday: int = 0
 
 
 class Store:
@@ -125,11 +149,12 @@ class Store:
 
     def add(
         self, owner_id: int, assignee_id: int, text: str, due_at: int | None, now: int, repeat: str | None = None,
+        list_id: int | None = None, someday: bool = False,
     ) -> Task:
         cur = self.db.execute(
-            """INSERT INTO tasks (owner_id, assignee_id, text, due_at, next_at, created_at, repeat)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (owner_id, assignee_id, text, due_at, due_at, now, repeat),
+            """INSERT INTO tasks (owner_id, assignee_id, text, due_at, next_at, created_at, repeat, list_id, someday)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (owner_id, assignee_id, text, due_at, due_at, now, repeat, list_id, int(someday and due_at is None)),
         )
         return self._task(self.db.execute("SELECT * FROM tasks WHERE id = ?", (cur.lastrowid,)).fetchone())
 
@@ -170,8 +195,10 @@ class Store:
     def set_due(self, task_id: int, due_at: int | None) -> bool:
         """A new time for the task (None: no time); the reminders start over."""
         cur = self.db.execute(
-            "UPDATE tasks SET due_at = ?, next_at = ?, nags = 0, repeat_day = NULL WHERE id = ? AND status = ?",
-            (due_at, due_at, task_id, OPEN),
+            """UPDATE tasks SET due_at = ?, next_at = ?, nags = 0, repeat_day = NULL,
+                   someday = CASE WHEN ? IS NULL THEN someday ELSE 0 END
+               WHERE id = ? AND status = ?""",
+            (due_at, due_at, due_at, task_id, OPEN),
         )
         return cur.rowcount > 0
 
@@ -242,8 +269,8 @@ class Store:
         self.db.execute("BEGIN")
         try:
             cur = self.db.execute(
-                """INSERT INTO tasks (owner_id, assignee_id, text, due_at, nags, status, created_at, done_at)
-                   SELECT owner_id, assignee_id, text, due_at, nags, ?, created_at, ? FROM tasks
+                """INSERT INTO tasks (owner_id, assignee_id, text, due_at, nags, status, created_at, done_at, list_id)
+                   SELECT owner_id, assignee_id, text, due_at, nags, ?, created_at, ?, list_id FROM tasks
                    WHERE id = ? AND status = ? AND repeat IS NOT NULL""",
                 (DONE, now, task_id, OPEN),
             )
@@ -273,6 +300,73 @@ class Store:
             (OPEN, now, nag_at, task_id, OPEN),
         )
         return cur.rowcount > 0
+
+    def set_list(self, task_id: int, list_id: int | None) -> bool:
+        cur = self.db.execute("UPDATE tasks SET list_id = ? WHERE id = ? AND status = ?", (list_id, task_id, OPEN))
+        return cur.rowcount > 0
+
+    def set_someday(self, task_id: int, someday: bool) -> bool:
+        """Only a task without a time can be "когда-нибудь"."""
+        cur = self.db.execute(
+            "UPDATE tasks SET someday = ? WHERE id = ? AND status = ? AND due_at IS NULL",
+            (int(someday), task_id, OPEN),
+        )
+        return cur.rowcount > 0
+
+    def to_review(self, user_id: int, now: int) -> list[Task]:
+        """For the weekly review: the inbox first, then long-overdue, then "когда-нибудь"."""
+        rows = self.db.execute(
+            """SELECT * FROM tasks WHERE assignee_id = ? AND status = ?
+                   AND (due_at IS NULL OR (due_at < ? AND repeat IS NULL))
+               ORDER BY CASE WHEN due_at IS NOT NULL THEN 1 WHEN someday THEN 2 ELSE 0 END, created_at, id""",
+            (user_id, OPEN, now - STALE_SECONDS),
+        )
+        return [self._task(r) for r in rows]
+
+    # --- lists ------------------------------------------------------------
+
+    def lists_of(self, user_id: int, now: int = 0) -> list[dict]:
+        """The person's lists, by name; the default ones the first time."""
+        rows = self.db.execute("SELECT id, name FROM lists WHERE owner_id = ? ORDER BY id", (user_id,)).fetchall()
+        if not rows:
+            for name in DEFAULT_LISTS:
+                self.db.execute("INSERT OR IGNORE INTO lists (owner_id, name, created_at) VALUES (?, ?, ?)", (user_id, name, now))
+            rows = self.db.execute("SELECT id, name FROM lists WHERE owner_id = ? ORDER BY id", (user_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_list(self, user_id: int, name: str, now: int) -> dict | None:
+        """The new list, or the existing one by that name; None if there are too many."""
+        name = " ".join(name.split())[:MAX_LIST_NAME]
+        existing = [lst for lst in self.lists_of(user_id, now) if lst["name"].casefold() == name.casefold()]
+        if existing:
+            return existing[0]
+        if not name or len(self.lists_of(user_id, now)) >= MAX_LISTS:
+            return None
+        cur = self.db.execute("INSERT INTO lists (owner_id, name, created_at) VALUES (?, ?, ?)", (user_id, name, now))
+        return {"id": cur.lastrowid, "name": name}
+
+    def list_name(self, list_id: int | None) -> str | None:
+        if list_id is None:
+            return None
+        row = self.db.execute("SELECT name FROM lists WHERE id = ?", (list_id,)).fetchone()
+        return row[0] if row else None
+
+    def list_names(self) -> dict[int, str]:
+        """Every list's name by id (a task for me can be in the asker's list)."""
+        return {row[0]: row[1] for row in self.db.execute("SELECT id, name FROM lists")}
+
+    def list_counts(self, user_id: int) -> dict[int, int]:
+        rows = self.db.execute(
+            "SELECT list_id, COUNT(*) FROM tasks WHERE assignee_id = ? AND status = ? AND list_id IS NOT NULL GROUP BY list_id",
+            (user_id, OPEN),
+        )
+        return {row[0]: row[1] for row in rows}
+
+    def list_of(self, user_id: int, list_id: object) -> bool:
+        """Whether list_id is one of the person's lists."""
+        if not isinstance(list_id, int) or isinstance(list_id, bool):
+            return False
+        return self.db.execute("SELECT 1 FROM lists WHERE id = ? AND owner_id = ?", (list_id, user_id)).fetchone() is not None
 
     # --- web logins -------------------------------------------------------
 

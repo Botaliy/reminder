@@ -29,9 +29,17 @@ async def read_message(
     if store.ai_requests(user_id, day) >= settings.ai_daily_per_user:
         raise LimitReached
     others = [name for uid, name in settings.allowed.items() if uid != user_id]
-    result = await parser.parse(text, settings.tz, now, task_for_when, people=others)
+    lists = [lst["name"] for lst in store.lists_of(user_id, now)]
+    result = await parser.parse(text, settings.tz, now, task_for_when, people=others, lists=lists)
     store.add_ai_usage(user_id, day, result.input_tokens, result.output_tokens)
     return result
+
+
+def list_id(store: Store, user_id: int, name: str | None) -> int | None:
+    """The id of the writer's list the AI picked by name."""
+    if not name:
+        return None
+    return next((lst["id"] for lst in store.lists_of(user_id) if lst["name"] == name), None)
 
 
 def assignee_id(settings: Settings, user_id: int, name: str | None) -> int:

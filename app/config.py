@@ -27,6 +27,9 @@ class Settings(BaseSettings):
 
     # The morning list of the day's tasks, at this local hour; -1 = none.
     digest_hour: int = 9
+    # The weekly review invite: weekday (0 = Monday, 6 = Sunday) and local hour; -1 = none.
+    review_weekday: int = 6
+    review_hour: int = 19
 
     data_dir: Path = Path("data")
 

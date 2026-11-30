@@ -470,3 +470,32 @@ h2.alert {
   padding: 6px 12px;
   font-size: 14px;
 }
+
+.chips.filter {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  margin: -6px 0 16px;
+  padding-bottom: 2px;
+  scrollbar-width: none;
+}
+.chips.filter::-webkit-scrollbar {
+  display: none;
+}
+.chips.filter .chip {
+  flex: none;
+  background: var(--card);
+}
+.chips.filter .chip.on {
+  background: var(--accent);
+}
+.chip-count {
+  margin-left: 6px;
+  opacity: 0.6;
+  font-size: 12px;
+}
+/* The sheet scrolls when the keyboard leaves it little room. */
+.sheet {
+  max-height: 88vh;
+  max-height: 88dvh;
+  overflow-y: auto;
+}

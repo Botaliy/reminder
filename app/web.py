@@ -26,7 +26,7 @@ from urllib.parse import parse_qsl
 
 from aiohttp import web
 
-from app.actions import LimitReached, assignee_id, close_task, created, read_message
+from app.actions import LimitReached, assignee_id, close_task, created, list_id, read_message
 from app.config import Settings
 from app.db import CANCELLED, DONE, OPEN, REPEATS, Store, Task
 from app.parse import MAX_TEXT_CHARS, ParseError, Parser
@@ -69,8 +69,10 @@ def check_init_data(init_data: str, bot_token: str, allowed: dict[int, str], now
     return None
 
 
-def task_json(task: Task) -> dict:
+def task_json(task: Task, list_names: dict[int, str] | None = None) -> dict:
     return {
+        "list_id": task.list_id, "list_name": (list_names or {}).get(task.list_id) if task.list_id else None,
+        "someday": bool(task.someday),
         "id": task.id, "text": task.text, "due_at": task.due_at, "status": task.status,
         "nags": task.nags, "created_at": task.created_at, "done_at": task.done_at,
         "repeat": task.repeat, "owner_id": task.owner_id, "assignee_id": task.assignee_id,
@@ -88,6 +90,10 @@ def build_app(
 ) -> web.Application:
     def now() -> int:
         return int(clock())
+
+    def tj(task: Task | None) -> dict:
+        assert task is not None
+        return task_json(task, store.list_names())
 
     def who(request: web.Request) -> int | None:
         scheme, _, init_data = request.headers.get("Authorization", "").partition(" ")
@@ -198,7 +204,16 @@ def build_app(
             "id": request[USER], "name": settings.allowed[request[USER]], "bot": bot_username,
             "people": [{"id": uid, "name": name} for uid, name in settings.allowed.items()],
             "push_key": push.public_key if push else None,
+            "lists": store.lists_of(request[USER], now()),
         })
+
+    async def add_list(request: web.Request) -> web.Response:
+        data = await body(request)
+        name = clean_text(data.get("name"))
+        made = store.add_list(request[USER], name, now()) if name else None
+        if made is None:
+            return error(400, "Не получилось создать список")
+        return web.json_response({"list": made, "lists": store.lists_of(request[USER], now())}, status=201)
 
     async def list_tasks(request: web.Request) -> web.Response:
         """Open: mine and the ones I asked others for; done: either."""
@@ -207,7 +222,8 @@ def build_app(
             tasks = store.done_for(user_id)
         else:
             tasks = store.open_for(user_id) + store.open_asked_by(user_id)
-        return web.json_response({"tasks": [task_json(t) for t in tasks], "now": now()})
+        names = store.list_names()
+        return web.json_response({"tasks": [task_json(t, names) for t in tasks], "now": now()})
 
     async def add_task(request: web.Request) -> web.Response:
         """{"text": "завтра в 10 позвонить"} is read by the AI; with a "due_at"
@@ -219,6 +235,9 @@ def build_app(
         repeat, for_whom = data.get("repeat"), data.get("assignee_id", user_id)
         if not valid_repeat(repeat) or not valid_person(for_whom):
             return error(400, "Непонятно, кому или как повторять")
+        in_list, someday = data.get("list_id"), data.get("someday") is True
+        if in_list is not None and not store.list_of(user_id, in_list):
+            return error(400, "Нет такого списка")
         if "due_at" in data:
             ok, due_at = valid_due(data["due_at"])
             if not ok:
@@ -230,14 +249,15 @@ def build_app(
                 # Never lose a task to the AI: keep the text, the page asks when.
                 task = store.add(user_id, user_id, text, None, now())
                 note = "Лимит разборов на сегодня исчерпан" if isinstance(e, LimitReached) else "ИИ сейчас не отвечает"
-                return web.json_response({"task": task_json(task), "note": f"{note} — записал как есть"}, status=201)
+                return web.json_response({"task": tj(task), "note": f"{note} — записал как есть"}, status=201)
             if not result.is_task:
                 return error(422, "Не понял, что напомнить")
             text, due_at, repeat = result.text, result.due_at, result.repeat
             for_whom = assignee_id(settings, user_id, result.assignee)
-        task = store.add(user_id, for_whom, text, due_at, now(), repeat if due_at is not None else None)
+            in_list, someday = list_id(store, user_id, result.list_name), result.someday
+        task = store.add(user_id, for_whom, text, due_at, now(), repeat if due_at is not None else None, in_list, someday)
         await created(tg, settings, task, now())
-        return web.json_response({"task": task_json(task)}, status=201)
+        return web.json_response({"task": tj(task)}, status=201)
 
     async def edit_task(request: web.Request) -> web.Response:
         """Everything is checked first: a bad field changes nothing."""
@@ -256,6 +276,12 @@ def build_app(
         assignee = data.get("assignee_id", task.assignee_id)
         if not valid_person(assignee):
             return error(400, "Нет такого человека")
+        in_list = data.get("list_id", task.list_id)
+        if in_list is not None and in_list != task.list_id and not store.list_of(request[USER], in_list):
+            return error(400, "Нет такого списка")
+        someday = data.get("someday", bool(task.someday))
+        if not isinstance(someday, bool):
+            return error(400, "Непонятно, когда-нибудь или нет")
 
         if text != task.text:
             store.set_text(task.id, text)
@@ -265,18 +291,22 @@ def build_app(
         repeat = repeat if due_at is not None else None
         if repeat != task.repeat:
             store.set_repeat(task.id, repeat)
+        if in_list != task.list_id:
+            store.set_list(task.id, in_list)
+        if due_at is None and someday != bool(task.someday):
+            store.set_someday(task.id, someday)
         if assignee != task.assignee_id:
             store.set_assignee(task.id, assignee)
             moved = store.get(task.id)
             if moved:
                 await created(tg, settings, moved, now())
-        return web.json_response({"task": task_json(store.get(task.id))})
+        return web.json_response({"task": tj(store.get(task.id))})
 
     async def finish(request: web.Request, status: str) -> web.Response:
         task = own_task(request)
         if task.status == OPEN:
             await close_task(store, tg, settings, task, status, now(), by=request[USER])
-        return web.json_response({"task": task_json(store.get(task.id))})
+        return web.json_response({"task": tj(store.get(task.id))})
 
     async def snooze(request: web.Request) -> web.Response:
         """From the push notification's "+15 мин"."""
@@ -285,7 +315,7 @@ def build_app(
         if not isinstance(minutes, int) or isinstance(minutes, bool) or not 0 < minutes <= MAX_SNOOZE_MINUTES:
             return error(400, "Непонятно, на сколько отложить")
         store.snooze(task.id, now() + minutes * 60)
-        return web.json_response({"task": task_json(store.get(task.id))})
+        return web.json_response({"task": tj(store.get(task.id))})
 
     # --- push -------------------------------------------------------------
 
@@ -319,7 +349,7 @@ def build_app(
         # Its time has passed: the reminders pick up in half an hour (not at night).
         nag_at = after_quiet_hours(current + 1800, settings.tz, settings.quiet_start, settings.quiet_end)
         store.reopen(task.id, current, nag_at)
-        return web.json_response({"task": task_json(store.get(task.id))})
+        return web.json_response({"task": tj(store.get(task.id))})
 
     # --- the page ---------------------------------------------------------
 
@@ -357,6 +387,7 @@ def build_app(
         web.post("/api/tasks/{task_id}/delete", delete),
         web.post("/api/tasks/{task_id}/reopen", reopen),
         web.post("/api/tasks/{task_id}/snooze", snooze),
+        web.post("/api/lists", add_list),
         web.post("/api/push/subscribe", subscribe),
         web.post("/api/push/unsubscribe", unsubscribe),
         web.get("/health", health),

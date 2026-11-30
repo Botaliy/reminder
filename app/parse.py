@@ -40,6 +40,11 @@ SYSTEM = """Ты разбираешь короткие сообщения для
 - assignee: кому напомнить. Если просят напомнить другому человеку («напомни Лене», «скажи \
 Саше») — его имя ровно так, как оно написано в списке людей в запросе; если про себя или \
 человека нет в списке — null.
+- list: в какой список из запроса задача подходит по смыслу («купить фильтр» — «Покупки» или \
+«Дом», «отчёт по проекту» — «Работа»); название ровно как в запросе; если ни один не подходит \
+или списков нет — null.
+- someday: true, если человек сам говорит, что срока нет («когда-нибудь», «как-нибудь», \
+«при случае», «на будущее»); иначе false.
 
 Как считать due (текущее время дано в запросе):
 - «через 20 минут», «через 2 часа» — от текущего времени;
@@ -64,6 +69,8 @@ class Parsed(BaseModel):
     # Required, nullable: structured output always fills every field.
     repeat: Literal["daily", "weekdays", "weekly", "monthly"] | None
     assignee: str | None
+    list: str | None
+    someday: bool
 
 
 @dataclass
@@ -73,6 +80,8 @@ class Result:
     due_at: int | None  # None: no time given, or one that didn't make sense
     repeat: str | None = None  # only with a due_at
     assignee: str | None = None  # one of the names given, or None: the writer
+    list_name: str | None = None  # one of the lists given
+    someday: bool = False
     input_tokens: int = 0
     output_tokens: int = 0
 
@@ -110,6 +119,7 @@ class Parser:
 
     async def parse(
         self, message: str, tz: ZoneInfo, now: int, task_for_when: str | None = None, people: list[str] | None = None,
+        lists: list[str] | None = None,
     ) -> Result:
         """A new task from a message, or — with task_for_when — only the time
         for an existing one ("когда напомнить?" -> "в пятницу вечером").
@@ -117,6 +127,8 @@ class Parser:
         parts = [now_line(now, tz)]
         if people and not task_for_when:
             parts.append("Люди, кому можно поручить: " + ", ".join(people) + ".")
+        if lists and not task_for_when:
+            parts.append("Списки: " + ", ".join(lists) + ".")
         if task_for_when:
             parts.append(WHEN_HINT.format(task=task_for_when))
         parts.append(f"<message>{message[:MAX_INPUT_CHARS]}</message>")
@@ -140,12 +152,15 @@ class Parser:
         text = " ".join(parsed.text.split())[:MAX_TEXT_CHARS]
         due_at = due_to_ts(parsed.due, tz, now)
         assignee = next((p for p in people or [] if parsed.assignee and p.lower() == parsed.assignee.strip().lower()), None)
+        list_name = next((n for n in lists or [] if parsed.list and n.casefold() == parsed.list.strip().casefold()), None)
         return Result(
             is_task=parsed.is_task and bool(text),
             text=text,
             due_at=due_at,
             repeat=parsed.repeat if due_at is not None else None,
             assignee=assignee,
+            list_name=list_name,
+            someday=parsed.someday and due_at is None,
             input_tokens=response.usage.input_tokens,
             output_tokens=response.usage.output_tokens,
         )

@@ -26,12 +26,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from app import views
-from app.actions import LimitReached, assignee_id, close_task, created, read_message
+from app.actions import LimitReached, assignee_id, close_task, created, list_id, read_message
 from app.config import Settings
 from app.db import CANCELLED, DONE, OPEN, Store, Task
 from app.parse import MAX_TEXT_CHARS, ParseError, Parser
 from app.telegram import Telegram, TelegramError
-from app.times import same_time_tomorrow
+from app.times import MORNING_HOUR, at_hour, next_weekday_at, same_time_tomorrow
 
 log = logging.getLogger("reminders.bot")
 
@@ -69,6 +69,8 @@ class Bot:
         self.waiting: dict[int, Waiting] = {}
         # For /health: when getUpdates last worked.
         self.last_ok = int(clock())
+        # The weekly review in progress: person -> task ids still to show.
+        self.reviews: dict[int, list[int]] = {}
         # (chat, message id) of the bot's messages about a task -> its id.
         self.messages: OrderedDict[tuple[int, int], int] = OrderedDict()
 
@@ -126,6 +128,14 @@ class Bot:
                 await self.tg.send(user_id, views.LOGIN_QUESTION, views.login_buttons(arg.removeprefix("login_")))
             elif command == "/list":
                 await self.send_list(user_id)
+            elif command == "/review":
+                await self.start_review(user_id)
+            elif command == "/lists":
+                lists = self.store.lists_of(user_id, self.now())
+                await self.tg.send(user_id, views.lists_view(lists, self.store.list_counts(user_id)))
+            elif command == "/newlist":
+                made = self.store.add_list(user_id, arg, self.now()) if arg.strip() else None
+                await self.tg.send(user_id, f"🗂 Список «{views.esc(made['name'])}» есть." if made else "Напиши так: /newlist Название")
             elif command == "/logout":
                 count = self.store.end_sessions_of(user_id)
                 await self.tg.send(user_id, f"Вышел из приложения на всех устройствах ({count}).")
@@ -175,9 +185,12 @@ class Bot:
             )
             return
         for_whom = assignee_id(self.settings, user_id, result.assignee)
-        task = self.store.add(user_id, for_whom, result.text, result.due_at, now, result.repeat)
+        task = self.store.add(
+            user_id, for_whom, result.text, result.due_at, now, result.repeat,
+            list_id(self.store, user_id, result.list_name), result.someday,
+        )
         await created(self.tg, self.settings, task, now)
-        if task.due_at is None:
+        if task.due_at is None and not task.someday:
             await self.ask_when(user_id, task, now)
         else:
             await self.send_planned(user_id, task.id, now)
@@ -218,12 +231,13 @@ class Bot:
     async def send_planned(self, user_id: int, task_id: int, now: int) -> None:
         task = self.store.get(task_id)
         if task:
-            text, buttons = views.planned(task, self.tz, now, self.settings.allowed)
+            text, buttons = views.planned(task, self.tz, now, self.settings.allowed, self.store.list_name(task.list_id))
             self.remember(user_id, await self.tg.send(user_id, text, buttons), task.id)
 
     def list_view(self, user_id: int):
         return views.task_list(
             self.store.open_for(user_id), self.store.open_asked_by(user_id), self.tz, self.now(), self.settings.allowed,
+            self.store.list_names(),
         )
 
     async def send_list(self, user_id: int) -> None:
@@ -239,6 +253,9 @@ class Bot:
         task_id, _, arg = rest.partition(":")
         if action in ("login", "nologin") and user_id in self.settings.allowed and message:
             await self.on_login(query["id"], user_id, action == "login", rest, message)
+            return
+        if action == "rv" and user_id in self.settings.allowed and message:
+            await self.on_review(query["id"], user_id, task_id, arg, message)
             return
         if user_id not in self.settings.allowed or not message or not task_id.isdigit():
             await self.tg.answer(query["id"])
@@ -282,6 +299,12 @@ class Bot:
         elif action == "edit":
             await self.tg.answer(query["id"])
             await self.ask_when(user_id, task, now)
+        elif action == "sd":
+            self.store.set_someday(task.id, True)
+            if (w := self.waiting.get(user_id)) and w.task_id == task.id:
+                del self.waiting[user_id]
+            await self.tg.answer(query["id"], "💭")
+            await self.edit_planned(chat_id, message_id, task.id, now)
         elif action == "at":
             await self.on_pick(query["id"], user_id, task, arg, chat_id, message_id, now)
         else:
@@ -302,13 +325,81 @@ class Bot:
             await self.tg.edit(chat_id, message_id, text, buttons)
             return
         self.store.set_due(task.id, due_at)
+        if due_at is None:
+            self.store.set_someday(task.id, False)  # "Без времени": the inbox
         if (w := self.waiting.get(user_id)) and w.task_id == task.id:
             del self.waiting[user_id]
         await self.tg.answer(query_id)
-        updated = self.store.get(task.id)
-        if updated:
-            text, buttons = views.planned(updated, self.tz, now, self.settings.allowed)
+        await self.edit_planned(chat_id, message_id, task.id, now)
+
+    async def edit_planned(self, chat_id: int, message_id: int, task_id: int, now: int) -> None:
+        task = self.store.get(task_id)
+        if task:
+            text, buttons = views.planned(task, self.tz, now, self.settings.allowed, self.store.list_name(task.list_id))
             await self.tg.edit(chat_id, message_id, text, buttons)
+
+    # --- the weekly review ------------------------------------------------
+
+    async def start_review(self, user_id: int, chat_id: int | None = None, message_id: int | None = None) -> None:
+        """One card per task, edited in place: the inbox, long-overdue, "когда-нибудь"."""
+        queue = [t.id for t in self.store.to_review(user_id, self.now())]
+        if not queue:
+            self.reviews.pop(user_id, None)
+            if message_id is None:
+                await self.tg.send(user_id, views.NOTHING_TO_REVIEW)
+            else:
+                await self.tg.edit(chat_id or user_id, message_id, views.NOTHING_TO_REVIEW)
+            return
+        self.reviews[user_id] = queue
+        if message_id is None:
+            message_id = await self.tg.send(user_id, "🗂 Разбор…")
+            chat_id = user_id
+        await self.show_review(user_id, chat_id or user_id, message_id)
+
+    async def show_review(self, user_id: int, chat_id: int, message_id: int) -> None:
+        queue = self.reviews.get(user_id, [])
+        while queue:
+            task = self.store.get(queue[0])
+            if task and task.status == OPEN and task.assignee_id == user_id:
+                text, buttons = views.review_card(task, len(queue), self.tz, self.now(), self.store.list_name(task.list_id))
+                await self.tg.edit(chat_id, message_id, text, buttons)
+                return
+            queue.pop(0)
+        self.reviews.pop(user_id, None)
+        await self.tg.edit(chat_id, message_id, views.REVIEW_DONE)
+
+    async def on_review(self, query_id: str, user_id: int, task_id: str, what: str, message: dict) -> None:
+        chat_id, message_id, now = message["chat"]["id"], message["message_id"], self.now()
+        if what == "start":
+            await self.tg.answer(query_id)
+            await self.start_review(user_id, chat_id, message_id)
+            return
+        if what == "end":
+            self.reviews.pop(user_id, None)
+            await self.tg.answer(query_id)
+            await self.tg.edit(chat_id, message_id, views.REVIEW_STOPPED)
+            return
+        queue = self.reviews.get(user_id)
+        task = self.store.get(int(task_id)) if task_id.isdigit() else None
+        if queue is None or not task or task.assignee_id != user_id or not queue or queue[0] != task.id:
+            # An old card (after a restart, or pressed twice): start over.
+            await self.tg.answer(query_id, "Начинаю разбор заново")
+            await self.start_review(user_id, chat_id, message_id)
+            return
+        if what in ("tmr", "mon"):
+            due = at_hour(now, self.tz, MORNING_HOUR, days=1) if what == "tmr" else next_weekday_at(now, self.tz, 0, MORNING_HOUR)
+            self.store.set_due(task.id, due)
+        elif what == "sd":
+            if task.due_at is not None:
+                self.store.set_due(task.id, None)
+            self.store.set_someday(task.id, True)
+        elif what in ("done", "del"):
+            await close_task(self.store, self.tg, self.settings, task, DONE if what == "done" else CANCELLED, now, by=user_id)
+        elif what == "when":
+            await self.ask_when(user_id, task, now)
+        queue.pop(0)
+        await self.tg.answer(query_id)
+        await self.show_review(user_id, chat_id, message_id)
 
     async def on_login(self, query_id: str, user_id: int, confirmed: bool, code: str, message: dict) -> None:
         chat_id, message_id = message["chat"]["id"], message["message_id"]

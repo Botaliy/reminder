@@ -75,6 +75,7 @@ class Scheduler:
                 log.exception("Reminder %s failed", task.id)
         try:
             await self.digests(now)
+            await self.review_invites(now)
         except Exception:
             log.exception("Digests failed")
         # For /health: the scheduler is alive.
@@ -101,6 +102,31 @@ class Scheduler:
             return
         if msg_id and task.msg_id:
             await self.tg.delete(task.assignee_id, task.msg_id)
+
+    async def review_invites(self, now: int) -> None:
+        """Once a week: "разберём входящие?" to whoever has something to sort."""
+        s = self.settings
+        if s.review_hour < 0:
+            return
+        moment = datetime.datetime.fromtimestamp(now, s.tz)
+        if moment.weekday() != s.review_weekday or not s.review_hour <= moment.hour < s.review_hour + DIGEST_WINDOW_HOURS:
+            return
+        year, week, _ = moment.isocalendar()
+        key = f"review-{year}-W{week:02d}"
+        for user_id in s.allowed:
+            if self.store.digest_sent(user_id, key):
+                continue
+            tasks = self.store.to_review(user_id, now)
+            if tasks:
+                inbox = sum(1 for t in tasks if t.due_at is None and not t.someday)
+                someday = sum(1 for t in tasks if t.due_at is None and t.someday)
+                text, buttons = views.review_invite(inbox, someday, len(tasks) - inbox - someday)
+                try:
+                    await self.tg.send(user_id, text, buttons)
+                except TelegramError as e:
+                    log.warning("Review invite for %s not sent: %s", user_id, e)
+                    continue
+            self.store.mark_digest(user_id, key)
 
     async def digests(self, now: int) -> None:
         s = self.settings

@@ -1,5 +1,5 @@
 import { computed, signal } from "@preact/signals";
-import { api, ApiError, type Me, type Repeat, type Task } from "./api";
+import { api, ApiError, type List, type Me, type Repeat, type Task } from "./api";
 import { haptic } from "./telegram";
 
 const SNAPSHOT_KEY = "reminders:tasks";
@@ -13,6 +13,8 @@ export const tab = signal<"open" | "done">("open");
 export const editing = signal<{ task: Task; askWhen: boolean } | null>(null);
 export const offline = signal(false);
 export const now = signal(nowSeconds());
+/** Show one list only; null: all. */
+export const listFilter = signal<number | null>(null);
 export const toast = signal<{ text: string; undo?: () => void } | null>(null);
 
 setInterval(() => (now.value = nowSeconds()), 20_000);
@@ -50,12 +52,15 @@ export const groups = computed(() => {
     { title: "Сегодня", tasks: [] },
     { title: "Завтра", tasks: [] },
     { title: "Позже", tasks: [] },
-    { title: "Без времени", tasks: [] },
+    { title: "Входящие", tasks: [] },
+    { title: "Когда-нибудь", tasks: [] },
     { title: "Попросил других", tasks: [] },
   ];
+  const only = listFilter.value;
   for (const task of openTasks.value) {
-    if (task.assignee_id !== myId && task.owner_id === myId) result[5].tasks.push(task);
-    else if (task.due_at === null) result[4].tasks.push(task);
+    if (only !== null && task.list_id !== only) continue;
+    if (task.assignee_id !== myId && task.owner_id === myId) result[6].tasks.push(task);
+    else if (task.due_at === null) result[task.someday ? 5 : 4].tasks.push(task);
     else if (task.due_at <= t) result[0].tasks.push(task);
     else if (day(task.due_at) === today) result[1].tasks.push(task);
     else if (day(task.due_at) - today <= 86_400_000 * 1.5) result[2].tasks.push(task);
@@ -100,7 +105,7 @@ export async function start(): Promise<void> {
     else if (error instanceof ApiError && error.status === 0) {
       // Offline at launch: the last known tasks, as the last known person.
       offline.value = true;
-      me.value = cachedMe() ?? { id: 0, name: "", bot: "", people: [], push_key: null };
+      me.value = cachedMe() ?? { id: 0, name: "", bot: "", people: [], push_key: null, lists: [] };
     } else failed(error);
   }
 }
@@ -142,7 +147,26 @@ export async function addTask(text: string): Promise<boolean> {
   }
 }
 
-export type Changes = { text?: string; due_at?: number | null; repeat?: Repeat | null; assignee_id?: number };
+export type Changes = {
+  text?: string;
+  due_at?: number | null;
+  repeat?: Repeat | null;
+  assignee_id?: number;
+  list_id?: number | null;
+  someday?: boolean;
+};
+
+export async function addList(name: string): Promise<List | null> {
+  try {
+    const { list, lists } = await api<{ list: List; lists: List[] }>("POST", "lists", { name });
+    if (me.value) me.value = { ...me.value, lists };
+    localStorage.setItem(ME_KEY, JSON.stringify(me.value));
+    return list;
+  } catch (error) {
+    failed(error);
+    return null;
+  }
+}
 
 export async function saveTask(task: Task, changes: Changes): Promise<boolean> {
   try {

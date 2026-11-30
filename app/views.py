@@ -18,7 +18,9 @@ HELP = (
     "• <i>напомни Лене в 18 забрать посылку</i>\n\n"
     "В нужное время придёт напоминание и будет повторяться, пока не нажмёшь «✅ Готово».\n\n"
     "Чтобы перенести, ответь на сообщение о задаче: <i>через 2 часа</i>, <i>в субботу</i>.\n\n"
-    "/list — что сейчас запланировано"
+    "/list — все задачи по разделам\n"
+    "/review — разобрать входящие и «когда-нибудь» (бот сам предложит в воскресенье)\n"
+    "/lists — списки, /newlist Название — новый список"
 )
 LIMIT_REACHED = "На сегодня лимит разборов исчерпан, завтра снова заработает. Время можно выбрать кнопками."
 PICK_WITH_BUTTONS = "ИИ сейчас не отвечает, не могу разобрать время. Выбери кнопкой выше или попробуй через минуту."
@@ -39,6 +41,10 @@ def help_text(web_url: str) -> str:
 
 def login_buttons(code: str) -> Buttons:
     return [[("✅ Войти", f"login:{code}"), ("Отмена", f"nologin:{code}")]]
+
+
+def _tag(list_name: str | None) -> str:
+    return f" <i>· {esc(list_name)}</i>" if list_name else ""
 
 
 def _repeat(task: Task) -> str:
@@ -63,15 +69,19 @@ def push_payload(task: Task, names: dict[int, str]) -> dict:
     return {"task_id": task.id, "title": f"⏰ {task.text}", "body": body, "tag": f"task-{task.id}"}
 
 
-def planned(task: Task, tz: ZoneInfo, now: int, names: dict[int, str] | None = None) -> tuple[str, Buttons]:
+def planned(
+    task: Task, tz: ZoneInfo, now: int, names: dict[int, str] | None = None, list_name: str | None = None,
+) -> tuple[str, Buttons]:
     """The answer to a new task, or after its time changed."""
     whom = ""
     if task.owner_id != task.assignee_id:
         whom = f" → {esc((names or {}).get(task.assignee_id, '?'))}"
-    if task.due_at is None:
-        text = f"📝 Записал без времени{whom}: {esc(task.text)}"
+    if task.due_at is None and task.someday:
+        text = f"💭 Когда-нибудь{whom}: {esc(task.text)}{_tag(list_name)}"
+    elif task.due_at is None:
+        text = f"📥 Во входящих{whom}: {esc(task.text)}{_tag(list_name)}"
     else:
-        text = f"⏰ Напомню {show(task.due_at, tz, now)}{whom}: {esc(task.text)}{_repeat(task)}"
+        text = f"⏰ Напомню {show(task.due_at, tz, now)}{whom}: {esc(task.text)}{_repeat(task)}{_tag(list_name)}"
     return text, [[("🕐 Изменить время", f"edit:{task.id}"), ("🗑 Удалить", f"del:{task.id}")]]
 
 
@@ -96,7 +106,7 @@ def ask_when(task: Task, tz: ZoneInfo, now: int) -> tuple[str, Buttons]:
     picks = [(label, f"at:{task.id}:{ts}") for label, ts in quick_picks(now, tz)]
     return (
         f"Когда напомнить: {esc(task.text)}?\nВыбери или напиши, например «в пятницу в 18».",
-        [picks[:2], picks[2:] + [("Без времени", f"at:{task.id}:0")]],
+        [picks[:2], picks[2:], [("💭 Когда-нибудь", f"sd:{task.id}"), ("📥 Без времени", f"at:{task.id}:0")]],
     )
 
 
@@ -112,23 +122,94 @@ def snoozed(task: Task, until: int, tz: ZoneInfo, now: int) -> str:
     return f"💤 Напомню {show(until, tz, now)}: {esc(task.text)}"
 
 
+# A long list makes a message past Telegram's limits: the rest is in the app.
+MAX_LISTED = 25
+
+
 def task_list(
     tasks: list[Task], asked: list[Task], tz: ZoneInfo, now: int, names: dict[int, str],
+    list_names: dict[int, str] | None = None,
 ) -> tuple[str, Buttons]:
-    """Mine, then the ones I asked others for."""
+    """By section: timed, the inbox, "когда-нибудь", then asked of others."""
     if not tasks and not asked:
         return "Ничего не запланировано. Напиши, что напомнить.", []
-    lines, buttons = [], []
-    for n, task in enumerate(tasks + asked, 1):
-        if n == len(tasks) + 1:
-            lines.append("\n<b>Попросил других:</b>")
-        when = show(task.due_at, tz, now) if task.due_at is not None else "без времени"
-        whom = f" → {esc(names.get(task.assignee_id, '?'))}" if task.assignee_id != task.owner_id and n > len(tasks) else ""
-        asker = f" <i>(просит {esc(names.get(task.owner_id, '?'))})</i>" if task.owner_id != task.assignee_id and n <= len(tasks) else ""
-        lines.append(f"{n}. {esc(task.text)}{whom}{asker} — <i>{when}</i>{_repeat(task)}")
-        # ":l": pressed in the list, which then redraws itself.
-        buttons.append([(f"✅ {n}", f"done:{task.id}:l"), (f"🕐 {n}", f"edit:{task.id}"), (f"🗑 {n}", f"del:{task.id}:l")])
+    list_names = list_names or {}
+    sections = [
+        ("⏰ <b>По времени</b>", [t for t in tasks if t.due_at is not None]),
+        ("📥 <b>Входящие</b>", [t for t in tasks if t.due_at is None and not t.someday]),
+        ("💭 <b>Когда-нибудь</b>", [t for t in tasks if t.due_at is None and t.someday]),
+        ("👥 <b>Попросил других</b>", asked),
+    ]
+    lines: list[str] = []
+    buttons: Buttons = []
+    n = 0
+    for title, section in sections:
+        if not section:
+            continue
+        lines.append(("\n" if lines else "") + title)
+        for task in section:
+            n += 1
+            if n > MAX_LISTED:
+                break
+            when = f" — <i>{show(task.due_at, tz, now)}</i>" if task.due_at is not None else ""
+            whom = f" → {esc(names.get(task.assignee_id, '?'))}" if task in asked else ""
+            asker = (
+                f" <i>(просит {esc(names.get(task.owner_id, '?'))})</i>"
+                if task.owner_id != task.assignee_id and task not in asked else ""
+            )
+            tag = _tag(list_names.get(task.list_id)) if task.list_id else ""
+            lines.append(f"{n}. {esc(task.text)}{whom}{asker}{when}{_repeat(task)}{tag}")
+            # ":l": pressed in the list, which then redraws itself.
+            buttons.append([(f"✅ {n}", f"done:{task.id}:l"), (f"🕐 {n}", f"edit:{task.id}"), (f"🗑 {n}", f"del:{task.id}:l")])
+    total = len(tasks) + len(asked)
+    if total > MAX_LISTED:
+        lines.append(f"\n…и ещё {total - MAX_LISTED} — все в приложении.")
     return "\n".join(lines), buttons
+
+
+def lists_view(lists: list[dict], counts: dict[int, int]) -> str:
+    lines = ["🗂 <b>Списки</b>"]
+    for lst in lists:
+        lines.append(f"• {esc(lst['name'])} — {counts.get(lst['id'], 0)}")
+    lines.append("\nНовый: /newlist Название. Список подбирается сам по смыслу задачи.")
+    return "\n".join(lines)
+
+
+# --- the weekly review: one card at a time, edited in place ------------------
+
+
+def review_invite(inbox: int, someday: int, stale: int) -> tuple[str, Buttons]:
+    parts = []
+    if inbox:
+        parts.append(f"во входящих — {inbox}")
+    if stale:
+        parts.append(f"давно просрочено — {stale}")
+    if someday:
+        parts.append(f"когда-нибудь — {someday}")
+    return (
+        "🗂 <b>Разбор недели</b>\n" + ", ".join(parts).capitalize() + ".\nРазложим за пару минут?",
+        [[("▶️ Начать", "rv:0:start"), ("Не сейчас", "rv:0:end")]],
+    )
+
+
+def review_card(task: Task, left: int, tz: ZoneInfo, now: int, list_name: str | None) -> tuple[str, Buttons]:
+    if task.due_at is not None:
+        where = f"просрочено с {show(task.due_at, tz, now)}"
+    else:
+        where = "когда-нибудь" if task.someday else "во входящих"
+    text = f"🗂 Разбор · осталось {left}\n\n<b>{esc(task.text)}</b>\n<i>{where}</i>{_tag(list_name)}"
+    t = task.id
+    return text, [
+        [("Завтра 9:00", f"rv:{t}:tmr"), ("В пн 9:00", f"rv:{t}:mon"), ("🕐 Время", f"rv:{t}:when")],
+        [("💭 Когда-нибудь", f"rv:{t}:sd"), ("⏭ Оставить", f"rv:{t}:skip")],
+        [("✅ Сделано", f"rv:{t}:done"), ("🗑 Удалить", f"rv:{t}:del")],
+        [("Закончить", f"rv:{t}:end")],
+    ]
+
+
+REVIEW_DONE = "✅ Разбор окончен — всё разложено."
+REVIEW_STOPPED = "Разбор отложен. Продолжить — /review"
+NOTHING_TO_REVIEW = "Разбирать нечего: входящие пусты, просроченного нет 👌"
 
 
 def digest(tasks: list[Task], tz: ZoneInfo, now: int, day_end: int) -> str | None:

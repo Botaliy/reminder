@@ -149,4 +149,6 @@ def test_list(store, settings):
     store.add(ME, ME, "позвонить", ts("2026-12-01 10:00"), NOW)
     store.add(WIFE, WIFE, "чужое", ts("2026-12-01 09:00"), NOW)
     say(bot, ME, "/list")
-    assert tg.sent[0]["text"] == "1. позвонить — <i>завтра в 10:00</i>\n2. без времени — <i>без времени</i>"
+    assert tg.sent[0]["text"] == (
+        "⏰ <b>По времени</b>\n1. позвонить — <i>завтра в 10:00</i>\n\n📥 <b>Входящие</b>\n2. без времени"
+    )

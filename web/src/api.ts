@@ -11,7 +11,13 @@ export type Task = {
   repeat: Repeat | null;
   owner_id: number;
   assignee_id: number;
+  list_id: number | null;
+  list_name: string | null;
+  /** No time on purpose ("когда-нибудь"), not just unsorted. */
+  someday: boolean;
 };
+
+export type List = { id: number; name: string };
 
 export type Repeat = "daily" | "weekdays" | "weekly" | "monthly";
 
@@ -29,6 +35,7 @@ export type Me = {
   people: { id: number; name: string }[];
   /** VAPID key for push; null when the server has no push. */
   push_key: string | null;
+  lists: List[];
 };
 
 export class ApiError extends Error {

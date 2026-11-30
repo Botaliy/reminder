@@ -3,7 +3,8 @@ import { api, ApiError, REPEAT_LABELS, type Repeat, type Task } from "./api";
 import { fromInput, quickPicks, showDue, toInput } from "./format";
 import { disablePush, enablePush, pushState, type PushState } from "./push";
 import {
-  addTask, type Changes, closeTask, doneTasks, editing, groups, logout, me, now, offline, openTasks, reopenTask,
+  addList, addTask, type Changes, closeTask, doneTasks, editing, groups, listFilter, logout, me, now, offline,
+  openTasks, reopenTask,
   saveTask, showTab, showToast, start, tab, toast,
 } from "./state";
 import { initDataStale, tgInitData } from "./telegram";
@@ -126,6 +127,7 @@ function Main() {
           Сделано
         </button>
       </nav>
+      {tab.value === "open" && <ListFilter />}
       <main>{tab.value === "open" ? <OpenList /> : <DoneList />}</main>
       {tab.value === "open" && <AddBar />}
       {editing.value && <EditSheet key={editing.value.task.id} task={editing.value.task} askWhen={editing.value.askWhen} />}
@@ -189,6 +191,27 @@ function PushToggle() {
   );
 }
 
+/** Chips under the tabs: all, or one list. */
+function ListFilter() {
+  const lists = me.value?.lists ?? [];
+  if (lists.length === 0) return null;
+  const counts = new Map<number, number>();
+  for (const t of openTasks.value) if (t.list_id !== null) counts.set(t.list_id, (counts.get(t.list_id) ?? 0) + 1);
+  return (
+    <div class="chips filter">
+      <button class={`chip small ${listFilter.value === null ? "on" : ""}`} onClick={() => (listFilter.value = null)}>
+        Все
+      </button>
+      {lists.map((l) => (
+        <button key={l.id} class={`chip small ${listFilter.value === l.id ? "on" : ""}`} onClick={() => (listFilter.value = l.id)}>
+          {l.name}
+          {counts.get(l.id) ? <span class="chip-count">{counts.get(l.id)}</span> : null}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function OpenList() {
   if (openTasks.value.length === 0) {
     return (
@@ -231,10 +254,11 @@ function TaskRow({ task }: { task: Task }) {
       <button class="body" onClick={() => (editing.value = { task, askWhen: false })}>
         <span class="text">{task.text}</span>
         <span class={`when ${overdue ? "alert" : ""}`}>
-          {task.due_at === null ? "без времени" : showDue(task.due_at, now.value)}
+          {task.due_at === null ? (task.someday ? "когда-нибудь" : "без времени") : showDue(task.due_at, now.value)}
           {overdue && task.nags > 0 && " · напоминаю"}
           {task.repeat && ` · 🔁 ${REPEAT_LABELS[task.repeat].toLowerCase()}`}
           {people}
+          {task.list_name && listFilter.value === null && ` · ${task.list_name}`}
         </span>
       </button>
     </li>
@@ -297,7 +321,10 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
   const [due, setDue] = useState<number | null>(task.due_at);
   const [repeat, setRepeat] = useState<Repeat | null>(task.repeat);
   const [assignee, setAssignee] = useState(task.assignee_id);
+  const [inList, setInList] = useState<number | null>(task.list_id);
+  const [someday, setSomeday] = useState(task.someday);
   const [busy, setBusy] = useState(false);
+  const lists = me.value?.lists ?? [];
   const people = me.value?.people ?? [];
   const dialog = useRef<HTMLDivElement>(null);
   const close = () => (editing.value = null);
@@ -308,14 +335,29 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
     return () => document.removeEventListener("keydown", onKey);
   }, []);
 
-  async function save(dueAt: number | null = due) {
+  function pickTime(ts: number | null, laterOnPurpose = false) {
+    setDue(ts);
+    setSomeday(ts === null && laterOnPurpose);
+    if (ts === null) setRepeat(null);
+  }
+
+  async function newList() {
+    const name = prompt("Название нового списка");
+    if (!name?.trim()) return;
+    const made = await addList(name.trim());
+    if (made) setInList(made.id);
+  }
+
+  async function save() {
     if (!text.trim()) return;
     setBusy(true);
     const changes: Changes = {};
     if (text.trim() !== task.text) changes.text = text.trim();
-    if (dueAt !== task.due_at) changes.due_at = dueAt;
-    if (repeat !== task.repeat) changes.repeat = dueAt === null ? null : repeat;
+    if (due !== task.due_at) changes.due_at = due;
+    if (repeat !== task.repeat) changes.repeat = due === null ? null : repeat;
     if (assignee !== task.assignee_id) changes.assignee_id = assignee;
+    if (inList !== task.list_id) changes.list_id = inList;
+    if (due === null && someday !== task.someday) changes.someday = someday;
     if (Object.keys(changes).length === 0 || (await saveTask(task, changes))) close();
     setBusy(false);
   }
@@ -332,12 +374,15 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
         <textarea value={text} onInput={(e) => setText(e.currentTarget.value)} rows={2} maxLength={300} />
         <div class="chips">
           {quickPicks(now.value).map((pick) => (
-            <button key={pick.label} class={`chip ${due === pick.ts ? "on" : ""}`} onClick={() => save(pick.ts)} disabled={busy}>
+            <button key={pick.label} class={`chip ${due === pick.ts ? "on" : ""}`} onClick={() => pickTime(pick.ts)} disabled={busy}>
               {pick.label}
             </button>
           ))}
-          <button class={`chip ${due === null ? "on" : ""}`} onClick={() => save(null)} disabled={busy}>
-            Без времени
+          <button class={`chip ${due === null && !someday ? "on" : ""}`} onClick={() => pickTime(null)} disabled={busy}>
+            📥 Во входящие
+          </button>
+          <button class={`chip ${due === null && someday ? "on" : ""}`} onClick={() => pickTime(null, true)} disabled={busy}>
+            💭 Когда-нибудь
           </button>
         </div>
         <label class="field">
@@ -362,6 +407,27 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
                 {r ? REPEAT_LABELS[r] : "Один раз"}
               </button>
             ))}
+          </div>
+        </div>
+        <div class="field">
+          <span class="muted small">Список</span>
+          <div class="chips">
+            <button class={`chip small ${inList === null ? "on" : ""}`} onClick={() => setInList(null)} disabled={busy}>
+              Без списка
+            </button>
+            {lists.map((l) => (
+              <button key={l.id} class={`chip small ${inList === l.id ? "on" : ""}`} onClick={() => setInList(l.id)} disabled={busy}>
+                {l.name}
+              </button>
+            ))}
+            {task.list_id !== null && !lists.some((l) => l.id === task.list_id) && (
+              <button class="chip small on" disabled>
+                {task.list_name}
+              </button>
+            )}
+            <button class="chip small" onClick={newList} disabled={busy}>
+              ＋ Новый
+            </button>
           </div>
         </div>
         {people.length > 1 && (
