@@ -3,7 +3,7 @@ import { api, ApiError, type ChecklistItem, REPEAT_LABELS, type Repeat, type Tas
 import { dayKey, dayTitle, fromInput, quickPicks, showDue, toInput } from "./format";
 import { disablePush, enablePush, pushState, type PushState } from "./push";
 import {
-  addList, addTask, type Changes, closeTask, commandAnswer, doneTasks, runPlan, editing, found, groups, listFilter, logout, managingLists, me,
+  addList, addTask, type Changes, closeTask, commandAnswer, doneTasks, runPlan, showingCalendar, editing, found, groups, listFilter, logout, managingLists, me,
   myDay, now, shareList,
   offline, openTasks, query, reopenTask, search, type Tab, week,
   saveTask, showTab, showToast, start, tab, toast,
@@ -114,6 +114,9 @@ function Main() {
         {!tgInitData() && me.value?.id !== 0 && (
           <div class="top-actions">
             <PushToggle />
+            <button class="bell" onClick={() => (showingCalendar.value = true)} title="Задачи в календаре" aria-label="Задачи в календаре">
+              📅
+            </button>
             <button class="link muted" onClick={() => confirm("Выйти из приложения на этом устройстве?") && logout()}>
               Выйти
             </button>
@@ -161,6 +164,7 @@ function Main() {
       {tab.value !== "done" && <AddBar />}
       {managingLists.value && <ListsSheet />}
       {commandAnswer.value && <CommandSheet />}
+      {showingCalendar.value && <CalendarSheet />}
       {editing.value && <EditSheet key={editing.value.task.id} task={editing.value.task} askWhen={editing.value.askWhen} />}
       {toast.value && (
         <div class="toast" role="status">
@@ -247,6 +251,55 @@ function ListFilter() {
   );
 }
 
+/** The calendar subscription: a secret link for Apple or Google Calendar. */
+function CalendarSheet() {
+  const [links, setLinks] = useState<{ url: string; webcal: string } | null>(null);
+  const close = () => (showingCalendar.value = false);
+  useEffect(() => {
+    api<{ url: string; webcal: string }>("GET", "calendar").then(setLinks, () => showToast("Не получилось получить ссылку"));
+  }, []);
+
+  async function renew() {
+    if (!confirm("Сделать новую ссылку? Старая подписка перестанет обновляться, её надо будет заменить.")) return;
+    setLinks(await api<{ url: string; webcal: string }>("POST", "calendar/new"));
+    showToast("Новая ссылка готова");
+  }
+
+  return (
+    <div class="sheet-backdrop" onClick={(e) => e.target === e.currentTarget && close()}>
+      <div class="sheet" role="dialog" aria-modal="true">
+        <div class="sheet-head">
+          <h2>📅 Задачи в календаре</h2>
+          <button class="link muted" onClick={close}>
+            Закрыть
+          </button>
+        </div>
+        <p class="muted small">
+          Подпишись — и задачи со временем и запланированные на день появятся в твоём календаре и будут обновляться сами.
+        </p>
+        {links && (
+          <>
+            <a class="button primary" href={links.webcal}>
+              Открыть в Календаре (iPhone, Mac)
+            </a>
+            <input class="item-input" readOnly value={links.url} onFocus={(e) => e.currentTarget.select()} />
+            <button class="button" onClick={() => navigator.clipboard.writeText(links.url).then(() => showToast("Скопировано"))}>
+              Скопировать ссылку
+            </button>
+            <p class="muted small">
+              Google: calendar.google.com → «Другие календари» → ＋ → «По URL» → вставить ссылку. Ссылка секретная: кто её знает, видит
+              твои задачи.
+            </p>
+            <button class="link muted" onClick={renew}>
+              Сделать новую ссылку
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** What the AI made of a command: an answer, or a plan to confirm. */
 function CommandSheet() {
   const command = commandAnswer.value!;
@@ -318,6 +371,9 @@ function ListsSheet() {
             </li>
           ))}
         </ul>
+        <button class="link" onClick={() => ((managingLists.value = false), (showingCalendar.value = true))}>
+          📅 Задачи в календаре iPhone, Mac или Google
+        </button>
         {others.length > 0 && <p class="muted small">Нажми на имя, чтобы открыть список: его задачи увидят оба, отмечать может любой.</p>}
         <form
           class="new-list"

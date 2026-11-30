@@ -81,6 +81,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at INTEGER NOT NULL
 );
 
+-- The secret address of each person's calendar feed (app.calendar).
+CREATE TABLE IF NOT EXISTS calendar_feeds (
+    user_id INTEGER PRIMARY KEY,
+    token   TEXT    NOT NULL UNIQUE
+);
+
 -- Browsers that get reminders as push notifications (the PWA).
 CREATE TABLE IF NOT EXISTS push_subscriptions (
     endpoint   TEXT    PRIMARY KEY,
@@ -581,6 +587,22 @@ class Store:
 
     def digest_sent(self, user_id: int, day: str) -> bool:
         return self.db.execute("SELECT 1 FROM digests WHERE user_id = ? AND day = ?", (user_id, day)).fetchone() is not None
+
+    def calendar_token(self, user_id: int, new: bool = False) -> str:
+        """The person's calendar feed token; new: a fresh one (the old link dies)."""
+        row = self.db.execute("SELECT token FROM calendar_feeds WHERE user_id = ?", (user_id,)).fetchone()
+        if row and not new:
+            return row[0]
+        token = secrets.token_urlsafe(24)
+        self.db.execute(
+            "INSERT INTO calendar_feeds (user_id, token) VALUES (?, ?) ON CONFLICT (user_id) DO UPDATE SET token = excluded.token",
+            (user_id, token),
+        )
+        return token
+
+    def calendar_user(self, token: str) -> int | None:
+        row = self.db.execute("SELECT user_id FROM calendar_feeds WHERE token = ?", (token,)).fetchone()
+        return row[0] if row else None
 
     def mark_digest(self, user_id: int, day: str) -> bool:
         """True the first time for this person and day."""

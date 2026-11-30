@@ -22,7 +22,8 @@ HELP = (
     "/list — все задачи по разделам\n"
     "/review — разобрать входящие и «когда-нибудь» (бот сам предложит в воскресенье)\n"
     "/lists — списки, /newlist Название — новый список\n"
-    "/share Покупки Лена — открыть список, /unshare — закрыть"
+    "/share Покупки Лена — открыть список, /unshare — закрыть\n"
+    "/calendar — задачи в Календаре iPhone, Mac или Google"
 )
 LIMIT_REACHED = "На сегодня лимит разборов исчерпан, завтра снова заработает. Время можно выбрать кнопками."
 PICK_WITH_BUTTONS = "ИИ сейчас не отвечает, не могу разобрать время. Выбери кнопкой выше или попробуй через минуту."
@@ -108,6 +109,19 @@ def assigned(task: Task, owner: str, tz: ZoneInfo, now: int) -> tuple[str, Butto
     when = f" {show(task.due_at, tz, now)}" if task.due_at is not None else ""
     text = f"📌 {esc(owner)} просит напомнить тебе{when}: {esc(task.text)}{_repeat(task)}"
     return text, [[("🕐 Другое время", f"edit:{task.id}"), ("🗑 Удалить", f"del:{task.id}")]]
+
+
+def calendar_help(url: str, new: bool) -> str:
+    fresh = "Новая ссылка готова, старая больше не работает.\n\n" if new else ""
+    return (
+        f"📅 {fresh}Твои задачи как календарь — подпишись, и они появятся рядом с остальными делами:\n\n"
+        f"<code>{esc(url)}</code>\n\n"
+        "<b>iPhone:</b> Настройки → Приложения → Календарь → Учётные записи → Новая учётная запись → "
+        "Другое → Подписной календарь → вставить ссылку.\n"
+        "<b>Mac:</b> Календарь → Файл → Новая подписка на календарь.\n"
+        "<b>Google:</b> calendar.google.com → «Другие календари» → ＋ → «По URL».\n\n"
+        "Ссылка секретная: кто её знает, видит твои задачи. Сменить — /calendar new"
+    )
 
 
 def added_to_shared(task: Task, list_name: str, who: str) -> str:

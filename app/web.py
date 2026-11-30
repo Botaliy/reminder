@@ -28,6 +28,7 @@ from urllib.parse import parse_qsl
 from aiohttp import web
 
 from app import views
+from app.calendar import feed
 from app.actions import (
     LimitReached, PendingPlans, apply_steps, assignee_id, close_task, created, list_id, plan_for, read_message, tell,
 )
@@ -487,6 +488,34 @@ def build_app(
             "Cache-Control": "public, max-age=31536000, immutable" if immutable else "no-cache",
         })
 
+    # --- the calendar feed ------------------------------------------------
+
+    def base_url(request: web.Request) -> str:
+        return settings.web_url.rstrip("/") if settings.web_url else f"{request.scheme}://{request.host}"
+
+    def calendar_links(request: web.Request, token: str) -> dict:
+        url = f"{base_url(request)}/cal/{token}.ics"
+        return {"url": url, "webcal": "webcal://" + url.split("://", 1)[1]}
+
+    async def calendar_info(request: web.Request) -> web.Response:
+        return web.json_response(calendar_links(request, store.calendar_token(request[USER])))
+
+    async def calendar_new(request: web.Request) -> web.Response:
+        await body(request)
+        return web.json_response(calendar_links(request, store.calendar_token(request[USER], new=True)))
+
+    async def calendar_feed(request: web.Request) -> web.Response:
+        """No login: the secret token in the address is the key (a new one kills the old)."""
+        user_id = store.calendar_user(request.match_info["token"])
+        if user_id is None or user_id not in settings.allowed:
+            return web.Response(status=404, text="Not found")
+        host = (settings.web_url.split("://", 1)[-1].split("/")[0]) or request.host
+        body_text = feed(store.open_for(user_id), settings.tz, host, now(), settings.web_url)
+        return web.Response(
+            text=body_text, content_type="text/calendar", charset="utf-8",
+            headers={"Cache-Control": "no-cache", "Referrer-Policy": "no-referrer"},
+        )
+
     async def health(request: web.Request) -> web.Response:
         """503 when the bot or the scheduler has stopped working."""
         return web.Response(text="ok") if healthy() else web.Response(status=503, text="stuck")
@@ -505,6 +534,9 @@ def build_app(
         web.post("/api/tasks/{task_id}/reopen", reopen),
         web.post("/api/tasks/{task_id}/snooze", snooze),
         web.post("/api/commands/{token}", run_plan),
+        web.get("/api/calendar", calendar_info),
+        web.post("/api/calendar/new", calendar_new),
+        web.get("/cal/{token}.ics", calendar_feed),
         web.post("/api/lists", add_list),
         web.post("/api/lists/{list_id}/share", share_list),
         web.post("/api/push/subscribe", subscribe),

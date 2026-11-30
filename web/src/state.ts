@@ -227,6 +227,7 @@ export function search(text: string): void {
 }
 
 export const managingLists = signal(false);
+export const showingCalendar = signal(false);
 /** The AI's answer to a command, with a token when there's a plan to confirm. */
 export const commandAnswer = signal<{ answer: string; token: string | null } | null>(null);
 

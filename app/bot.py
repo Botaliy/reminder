@@ -138,6 +138,8 @@ class Bot:
                 lists = self.store.lists_of(user_id, self.now())
                 counts = self.store.list_counts(user_id)
                 await self.tg.send(user_id, views.lists_view(lists, counts, user_id, self.settings.allowed))
+            elif command == "/calendar":
+                await self.send_calendar(user_id, new=arg.strip() == "new")
             elif command in ("/share", "/unshare"):
                 await self.share(user_id, arg, command == "/share")
             elif command == "/newlist":
@@ -266,6 +268,14 @@ class Bot:
             self.store.open_for(user_id), self.store.open_asked_by(user_id), self.tz, self.now(), self.settings.allowed,
             self.store.list_names(), self.store.open_shared(user_id),
         )
+
+    async def send_calendar(self, user_id: int, new: bool) -> None:
+        if not self.settings.web_url:
+            await self.tg.send(user_id, "Календарь работает, когда у приложения есть адрес (WEB_URL).")
+            return
+        token = self.store.calendar_token(user_id, new=new)
+        url = f"{self.settings.web_url.rstrip('/')}/cal/{token}.ics"
+        await self.tg.send(user_id, views.calendar_help(url, new))
 
     async def share(self, user_id: int, arg: str, on: bool) -> None:
         """/share Покупки Лена: the last word is the person, the rest the list."""
