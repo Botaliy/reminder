@@ -60,8 +60,14 @@ def _repeat(task: Task) -> str:
     return f" 🔁 <i>{REPEAT_LABELS[task.repeat]}</i>" if task.repeat in REPEAT_LABELS else ""
 
 
+# From this reminder on they come daily: ask whether it still matters.
+STILL_NEEDED_FROM = 6
+
+
 def reminder(task: Task, names: dict[int, str]) -> tuple[str, Buttons]:
     again = " <i>(ещё раз)</i>" if task.nags else ""
+    if task.nags >= STILL_NEEDED_FROM:
+        again = "\n<i>Напоминаю уже несколько дней — ещё актуально? Если нет, удали.</i>"
     asker = f"\n<i>Просит {esc(names.get(task.owner_id, '?'))}</i>" if task.owner_id != task.assignee_id else ""
     return f"⏰ {_star(task)}{esc(task.text)}{_progress(task)}{again}{asker}", [
         [("✅ Готово", f"done:{task.id}")],
@@ -117,6 +123,12 @@ def ask_when(task: Task, tz: ZoneInfo, now: int) -> tuple[str, Buttons]:
         f"Когда напомнить: {esc(task.text)}?\nВыбери или напиши, например «в пятницу в 18».",
         [picks[:2], picks[2:], [("💭 Когда-нибудь", f"sd:{task.id}"), ("📥 Без времени", f"at:{task.id}:0")]],
     )
+
+
+def undo_button(task: Task) -> Buttons:
+    """Under "✅ …" / "🗑 …": a missed tap can be taken back (not for a
+    repeating task: its "done" already moved it on)."""
+    return [] if task.repeat else [[("↩️ Вернуть", f"undo:{task.id}")]]
 
 
 def done(task: Task) -> str:

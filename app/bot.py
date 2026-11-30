@@ -31,7 +31,7 @@ from app.config import Settings
 from app.db import CANCELLED, DONE, OPEN, Store, Task
 from app.parse import MAX_TEXT_CHARS, ParseError, Parser
 from app.telegram import Telegram, TelegramError
-from app.times import MORNING_HOUR, at_hour, next_weekday_at, same_time_tomorrow
+from app.times import MORNING_HOUR, after_quiet_hours, at_hour, next_weekday_at, same_time_tomorrow
 
 log = logging.getLogger("reminders.bot")
 
@@ -267,6 +267,15 @@ class Bot:
 
         chat_id, message_id, now = message["chat"]["id"], message["message_id"], self.now()
         from_list = arg == "l"
+        if action == "undo":
+            s = self.settings
+            nag_at = after_quiet_hours(now + 1800, s.tz, s.quiet_start, s.quiet_end)
+            if self.store.reopen(task.id, now, nag_at):
+                await self.tg.answer(query["id"], "Вернул")
+            else:
+                await self.tg.answer(query["id"])
+            await self.edit_planned(chat_id, message_id, task.id, now)
+            return
         if task.status != OPEN:
             await self.tg.answer(query["id"], "Эта задача уже закрыта")
             if from_list:
@@ -284,7 +293,7 @@ class Bot:
             if from_list:
                 await self.redraw_list(user_id, chat_id, message_id)
             elif view:
-                await self.tg.edit(chat_id, message_id, view)
+                await self.tg.edit(chat_id, message_id, view, views.undo_button(task))
         elif action in ("snz", "tmr"):
             if action == "tmr":
                 until = same_time_tomorrow(now, self.tz)

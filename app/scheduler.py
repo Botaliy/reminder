@@ -32,6 +32,8 @@ log = logging.getLogger("reminders.scheduler")
 
 TICK_SECONDS = 15
 NAG_MINUTES = (30, 120, 240)  # after the 1st reminder, the 2nd, the 3rd and on
+# After this many, once a day ("ещё актуально?"): every 4 hours forever gets a bot muted.
+NAGS_BEFORE_DAILY = 6
 RETRY_SECONDS = 600
 # Started late (a restart at noon): the digest still goes out within these hours.
 DIGEST_WINDOW_HOURS = 3
@@ -50,7 +52,10 @@ class Scheduler:
         self.last_tick = int(clock())
 
     def next_nag(self, sent_at: int, nags_before: int) -> int:
-        minutes = NAG_MINUTES[min(nags_before, len(NAG_MINUTES) - 1)]
+        if nags_before + 1 >= NAGS_BEFORE_DAILY:
+            minutes = 24 * 60
+        else:
+            minutes = NAG_MINUTES[min(nags_before, len(NAG_MINUTES) - 1)]
         s = self.settings
         return after_quiet_hours(sent_at + minutes * 60, s.tz, s.quiet_start, s.quiet_end)
 

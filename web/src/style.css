@@ -574,3 +574,17 @@ h2.alert {
   line-height: 18px;
   font-size: 11px;
 }
+
+/* A 24px circle, a 44px place to tap. */
+.check::before {
+  content: "";
+  position: absolute;
+  inset: -10px;
+}
+.toast {
+  white-space: normal;
+  max-width: calc(100vw - 32px);
+}
+.top.in-telegram:empty {
+  display: none;
+}

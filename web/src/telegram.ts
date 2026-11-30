@@ -10,6 +10,8 @@ export type TgWebApp = {
   expand(): void;
   onEvent(event: string, callback: () => void): void;
   HapticFeedback?: { notificationOccurred(type: "success" | "warning" | "error"): void };
+  BackButton?: { show(): void; hide(): void; onClick(cb: () => void): void; offClick(cb: () => void): void };
+  setHeaderColor?(color: string): void;
 };
 
 declare global {

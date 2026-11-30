@@ -42,6 +42,16 @@ COOKIE = "reminders_session"
 MAX_INIT_DATA_AGE = 24 * 3600
 MAX_AHEAD_SECONDS = 5 * 365 * 24 * 3600
 MAX_SNOOZE_MINUTES = 24 * 60
+# Login codes per address in LOGIN_WINDOW: the endpoint needs no login, and
+# the table of pending codes is capped, so one client mustn't fill it.
+LOGINS_PER_ADDRESS = 10
+LOGIN_WINDOW = 600
+# Only our own files; Telegram's script for the Mini App; Telegram Web may frame us.
+CSP = (
+    "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self'; img-src 'self' data:; "
+    "connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; form-action 'self'; "
+    "frame-ancestors 'self' https://web.telegram.org"
+)
 DIST = Path(__file__).resolve().parent.parent / "web" / "dist"
 
 USER = web.RequestKey("user", int)
@@ -128,6 +138,7 @@ def build_app(
         response = await handler(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault("Content-Security-Policy", CSP)
         return response
 
     async def body(request: web.Request) -> dict:
@@ -166,8 +177,20 @@ def build_app(
 
     # --- login ------------------------------------------------------------
 
+    login_attempts: dict[str, list[int]] = {}
+
     async def login_start(request: web.Request) -> web.Response:
-        code = store.new_login(now())
+        # nginx in front puts the client's address here; without it, the peer's.
+        address = request.headers.get("X-Real-IP") or request.remote or "?"
+        current = now()
+        recent = [t for t in login_attempts.get(address, []) if t > current - LOGIN_WINDOW]
+        if len(recent) >= LOGINS_PER_ADDRESS:
+            return error(429, "Слишком много попыток входа, попробуй через пару минут")
+        login_attempts[address] = [*recent, current]
+        if len(login_attempts) > 1000:  # forget the quiet ones
+            for key in [k for k, v in login_attempts.items() if not v or v[-1] <= current - LOGIN_WINDOW]:
+                del login_attempts[key]
+        code = store.new_login(current)
         if code is None:
             return error(429, "Слишком много попыток входа, попробуй через пару минут")
         return web.json_response({"code": code, "link": f"https://t.me/{bot_username}?start=login_{code}"})

@@ -1,6 +1,6 @@
 import { computed, signal } from "@preact/signals";
 import { api, ApiError, type ChecklistItem, type List, type Me, type Repeat, type Task } from "./api";
-import { atHour, dayKey } from "./format";
+import { atHour, dayKey, showDue } from "./format";
 import { haptic } from "./telegram";
 
 const SNAPSHOT_KEY = "reminders:tasks";
@@ -169,9 +169,14 @@ export async function addTask(text: string): Promise<boolean> {
     const { task, note } = await api<{ task: Task; note?: string }>("POST", "tasks", { text });
     setOpen([...openTasks.value, task]);
     haptic("success");
-    // Saved without the AI: say so, the "when?" sheet opens below.
+    // How the AI read it, so a wrong time is noticed right away.
+    const where = task.list_name ? ` · ${task.list_name}` : "";
+    const whom = task.assignee_id !== me.value?.id ? ` · → ${me.value?.people.find((p) => p.id === task.assignee_id)?.name}` : "";
     if (note) showToast(note);
-    if (task.due_at === null) editing.value = { task, askWhen: true };
+    else if (task.due_at !== null) showToast(`⏰ ${showDue(task.due_at, nowSeconds())}${whom}${where}`);
+    else if (task.someday) showToast(`💭 Когда-нибудь${where}`);
+    // No time and not "когда-нибудь": ask when.
+    if (task.due_at === null && !task.someday) editing.value = { task, askWhen: true };
     return true;
   } catch (error) {
     failed(error);

@@ -107,8 +107,9 @@ function Main() {
 
   return (
     <div class="app">
-      <header class="top">
-        <h1>Напоминания</h1>
+      <header class={`top ${tgInitData() ? "in-telegram" : ""}`}>
+        {/* Telegram shows the app's name itself. */}
+        {!tgInitData() && <h1>Напоминания</h1>}
         {!tgInitData() && me.value?.id !== 0 && (
           <div class="top-actions">
             <PushToggle />
@@ -380,15 +381,20 @@ function DoneList() {
 
 function AddBar() {
   const [text, setText] = useState("");
-  const [busy, setBusy] = useState(false);
+  // Requests in flight: the field stays usable (and the keyboard open) meanwhile.
+  const [pending, setPending] = useState(0);
+  const busy = pending > 0;
 
   async function submit(event: Event) {
     event.preventDefault();
     const value = text.trim();
-    if (!value || busy) return;
-    setBusy(true);
-    if (await addTask(value)) setText("");
-    setBusy(false);
+    if (!value) return;
+    setText("");
+    setPending((n) => n + 1);
+    const ok = await addTask(value);
+    setPending((n) => n - 1);
+    // Not saved: give the text back, unless something new is being typed.
+    if (!ok) setText((current) => current || value);
   }
 
   return (
@@ -399,10 +405,9 @@ function AddBar() {
         placeholder="Что и когда напомнить?"
         enterKeyHint="send"
         maxLength={500}
-        disabled={busy}
         aria-label="Новая задача"
       />
-      <button class="send" type="submit" disabled={busy || !text.trim()} aria-label="Добавить">
+      <button class="send" type="submit" disabled={!text.trim() && !busy} aria-label="Добавить">
         {busy ? <span class="spinner" /> : "↑"}
       </button>
     </form>
@@ -431,7 +436,15 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && close();
     document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
+    // Inside Telegram, its Back button closes the sheet.
+    const back = window.Telegram?.WebApp?.BackButton;
+    back?.onClick(close);
+    back?.show();
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      back?.offClick(close);
+      back?.hide();
+    };
   }, []);
 
   function pickTime(ts: number | null, laterOnPurpose = false) {
