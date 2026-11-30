@@ -3,7 +3,8 @@ import { api, ApiError, type ChecklistItem, REPEAT_LABELS, type Repeat, type Tas
 import { dayKey, dayTitle, fromInput, quickPicks, showDue, toInput } from "./format";
 import { disablePush, enablePush, pushState, type PushState } from "./push";
 import {
-  addList, addTask, type Changes, closeTask, doneTasks, editing, found, groups, listFilter, logout, me, myDay, now,
+  addList, addTask, type Changes, closeTask, doneTasks, editing, found, groups, listFilter, logout, managingLists, me,
+  myDay, now, shareList,
   offline, openTasks, query, reopenTask, search, type Tab, week,
   saveTask, showTab, showToast, start, tab, toast,
 } from "./state";
@@ -158,6 +159,7 @@ function Main() {
         </>
       )}
       {tab.value !== "done" && <AddBar />}
+      {managingLists.value && <ListsSheet />}
       {editing.value && <EditSheet key={editing.value.task.id} task={editing.value.task} askWhen={editing.value.askWhen} />}
       {toast.value && (
         <div class="toast" role="status">
@@ -233,9 +235,70 @@ function ListFilter() {
       {lists.map((l) => (
         <button key={l.id} class={`chip small ${listFilter.value === l.id ? "on" : ""}`} onClick={() => (listFilter.value = l.id)}>
           {l.name}
+          {l.members.length > 0 || l.owner_id !== me.value?.id ? " 👥" : ""}
           {counts.get(l.id) ? <span class="chip-count">{counts.get(l.id)}</span> : null}
         </button>
       ))}
+      <button class="chip small" onClick={() => (managingLists.value = true)} aria-label="Настроить списки">
+        ⚙︎
+      </button>
+    </div>
+  );
+}
+
+/** Lists: who else sees each of mine; leaving one shared with me; a new one. */
+function ListsSheet() {
+  const [name, setName] = useState("");
+  const myId = me.value?.id;
+  const others = (me.value?.people ?? []).filter((p) => p.id !== myId);
+  const close = () => (managingLists.value = false);
+  return (
+    <div class="sheet-backdrop" onClick={(e) => e.target === e.currentTarget && close()}>
+      <div class="sheet" role="dialog" aria-modal="true">
+        <div class="sheet-head">
+          <h2>Списки</h2>
+          <button class="link muted" onClick={close}>
+            Закрыть
+          </button>
+        </div>
+        <ul class="lists">
+          {(me.value?.lists ?? []).map((l) => (
+            <li key={l.id}>
+              <span class="list-name">{l.name}</span>
+              {l.owner_id === myId ? (
+                <span class="chips">
+                  {others.map((p) => {
+                    const on = l.members.includes(p.id);
+                    return (
+                      <button key={p.id} class={`chip small ${on ? "on" : ""}`} onClick={() => shareList(l, p.id, !on)}>
+                        {on ? "👥 " : ""}
+                        {p.name}
+                      </button>
+                    );
+                  })}
+                </span>
+              ) : (
+                <span class="chips">
+                  <span class="muted small">список {personName(l.owner_id)}</span>
+                  <button class="chip small" onClick={() => myId && confirm(`Выйти из списка «${l.name}»?`) && shareList(l, myId, false)}>
+                    Выйти
+                  </button>
+                </span>
+              )}
+            </li>
+          ))}
+        </ul>
+        {others.length > 0 && <p class="muted small">Нажми на имя, чтобы открыть список: его задачи увидят оба, отмечать может любой.</p>}
+        <form
+          class="new-list"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (name.trim() && (await addList(name.trim()))) setName("");
+          }}
+        >
+          <input class="item-input" value={name} placeholder="＋ Новый список" maxLength={40} onInput={(e) => setName(e.currentTarget.value)} />
+        </form>
+      </div>
     </div>
   );
 }
@@ -333,9 +396,11 @@ function TaskRow({ task }: { task: Task }) {
   const people =
     task.owner_id === myId && task.assignee_id !== myId
       ? ` · → ${personName(task.assignee_id)}`
-      : task.owner_id !== myId
+      : task.owner_id !== myId && task.assignee_id === myId
         ? ` · просит ${personName(task.owner_id)}`
-        : "";
+        : task.owner_id !== myId
+          ? ` · ${personName(task.owner_id)}`
+          : "";
   return (
     <li class="task">
       <button class="check" aria-label="Готово" onClick={() => closeTask(task, "done")} />
@@ -547,6 +612,7 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
             {lists.map((l) => (
               <button key={l.id} class={`chip small ${inList === l.id ? "on" : ""}`} onClick={() => setInList(l.id)} disabled={busy}>
                 {l.name}
+                {l.members.length > 0 || l.owner_id !== me.value?.id ? " 👥" : ""}
               </button>
             ))}
             {task.list_id !== null && !lists.some((l) => l.id === task.list_id) && (

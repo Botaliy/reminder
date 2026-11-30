@@ -59,6 +59,8 @@ async def main() -> None:
     store.add(ME, ME, "Купить фильтр для воды", None, now, list_id=shop)
     store.add(ME, ME, "Научиться играть на гитаре", None, now, someday=True)
     store.add(ME, ME, "Починить кран", at_hour(now, tz, 18, days=2), now, list_id=home)
+    store.share_list(shop, ME, WIFE)
+    store.add(WIFE, WIFE, "Молоко и хлеб", None, now, list_id=shop)
     trip = store.add(ME, ME, "Собраться в отпуск", None, now, important=True)
     store.set_fields(
         trip.id, planned_on=datetime.datetime.fromtimestamp(now, tz).date().isoformat(), notes="Паспорта в верхнем ящике",

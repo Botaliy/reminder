@@ -26,7 +26,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from app import views
-from app.actions import LimitReached, assignee_id, close_task, created, list_id, read_message
+from app.actions import LimitReached, assignee_id, close_task, created, list_id, read_message, tell
 from app.config import Settings
 from app.db import CANCELLED, DONE, OPEN, Store, Task
 from app.parse import MAX_TEXT_CHARS, ParseError, Parser
@@ -132,7 +132,10 @@ class Bot:
                 await self.start_review(user_id)
             elif command == "/lists":
                 lists = self.store.lists_of(user_id, self.now())
-                await self.tg.send(user_id, views.lists_view(lists, self.store.list_counts(user_id)))
+                counts = self.store.list_counts(user_id)
+                await self.tg.send(user_id, views.lists_view(lists, counts, user_id, self.settings.allowed))
+            elif command in ("/share", "/unshare"):
+                await self.share(user_id, arg, command == "/share")
             elif command == "/newlist":
                 made = self.store.add_list(user_id, arg, self.now()) if arg.strip() else None
                 await self.tg.send(user_id, f"🗂 Список «{views.esc(made['name'])}» есть." if made else "Напиши так: /newlist Название")
@@ -153,7 +156,7 @@ class Bot:
     def task_replied_to(self, user_id: int, message_id: int) -> Task | None:
         task_id = self.messages.get((user_id, message_id))
         task = self.store.get(task_id) if task_id else self.store.by_reminder(user_id, message_id)
-        if task and task.status == OPEN and user_id in (task.owner_id, task.assignee_id):
+        if task and task.status == OPEN and self.store.can_touch(user_id, task):
             return task
         return None
 
@@ -187,9 +190,9 @@ class Bot:
         for_whom = assignee_id(self.settings, user_id, result.assignee)
         task = self.store.add(
             user_id, for_whom, result.text, result.due_at, now, result.repeat,
-            list_id(self.store, user_id, result.list_name), result.someday, result.important,
+            list_id(self.store, user_id, result.list_name, self.settings.allowed), result.someday, result.important,
         )
-        await created(self.tg, self.settings, task, now)
+        await created(self.tg, self.settings, task, now, self.store)
         if task.due_at is None and not task.someday:
             await self.ask_when(user_id, task, now)
         else:
@@ -237,8 +240,34 @@ class Bot:
     def list_view(self, user_id: int):
         return views.task_list(
             self.store.open_for(user_id), self.store.open_asked_by(user_id), self.tz, self.now(), self.settings.allowed,
-            self.store.list_names(),
+            self.store.list_names(), self.store.open_shared(user_id),
         )
+
+    async def share(self, user_id: int, arg: str, on: bool) -> None:
+        """/share Покупки Лена: the last word is the person, the rest the list."""
+        list_part, _, person = arg.strip().rpartition(" ")
+        whom = next((uid for uid, name in self.settings.allowed.items() if name.casefold() == person.casefold()), None)
+        lst = next(
+            (lst for lst in self.store.lists_of(user_id, self.now())
+             if lst["name"].casefold() == " ".join(list_part.split()).casefold()),
+            None,
+        )
+        usage = "Напиши так: /share Покупки Лена" if on else "Напиши так: /unshare Покупки Лена"
+        if not lst or whom is None or whom == user_id:
+            await self.tg.send(user_id, usage)
+            return
+        if on and lst["owner_id"] != user_id:
+            await self.tg.send(user_id, "Открыть список может только тот, кто его создал.")
+            return
+        name, who = views.esc(lst["name"]), views.esc(self.settings.allowed[whom])
+        if on:
+            if self.store.share_list(lst["id"], user_id, whom):
+                await tell(self.tg, whom, views.shared_list(lst["name"], self.settings.allowed[user_id]))
+            await self.tg.send(user_id, f"🗂 Список «{name}» открыт: {who} теперь видит его задачи.")
+        elif self.store.unshare_list(lst["id"], user_id, whom):
+            await self.tg.send(user_id, f"🗂 {who} больше не видит список «{name}».")
+        else:
+            await self.tg.send(user_id, usage)
 
     async def send_list(self, user_id: int) -> None:
         text, buttons = self.list_view(user_id)
@@ -261,7 +290,7 @@ class Bot:
             await self.tg.answer(query["id"])
             return
         task = self.store.get(int(task_id))
-        if not task or user_id not in (task.owner_id, task.assignee_id):
+        if not task or not self.store.can_touch(user_id, task):
             await self.tg.answer(query["id"], "Задача не найдена")
             return
 

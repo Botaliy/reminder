@@ -86,11 +86,13 @@ export const groups = computed(() => {
     { title: "Входящие", tasks: [] },
     { title: "Когда-нибудь", tasks: [] },
     { title: "Попросил других", tasks: [] },
+    { title: "В общих списках", tasks: [] },
   ];
   const only = listFilter.value;
   for (const task of openTasks.value) {
     if (only !== null && task.list_id !== only) continue;
     if (task.assignee_id !== myId && task.owner_id === myId) result[6].tasks.push(task);
+    else if (task.assignee_id !== myId && task.owner_id !== myId) result[7].tasks.push(task);
     else if (task.due_at === null) result[task.someday ? 5 : 4].tasks.push(task);
     else if (task.due_at <= t) result[0].tasks.push(task);
     else if (day(task.due_at) === today) result[1].tasks.push(task);
@@ -214,6 +216,19 @@ export function search(text: string): void {
       failed(error);
     }
   }, 300);
+}
+
+export const managingLists = signal(false);
+
+export async function shareList(list: List, userId: number, on: boolean): Promise<void> {
+  try {
+    const { lists } = await api<{ lists: List[] }>("POST", `lists/${list.id}/share`, { user_id: userId, on });
+    if (me.value) me.value = { ...me.value, lists };
+    localStorage.setItem(ME_KEY, JSON.stringify(me.value));
+    await refresh(true);
+  } catch (error) {
+    failed(error);
+  }
 }
 
 export async function addList(name: string): Promise<List | null> {

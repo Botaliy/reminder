@@ -27,7 +27,8 @@ from urllib.parse import parse_qsl
 
 from aiohttp import web
 
-from app.actions import LimitReached, assignee_id, close_task, created, list_id, read_message
+from app import views
+from app.actions import LimitReached, assignee_id, close_task, created, list_id, read_message, tell
 from app.config import Settings
 from app.db import CANCELLED, DONE, MAX_CHECKLIST, MAX_ITEM, MAX_NOTES, OPEN, REPEATS, Store, Task
 from app.parse import MAX_TEXT_CHARS, ParseError, Parser
@@ -153,7 +154,7 @@ def build_app(
     def own_task(request: web.Request) -> Task:
         task_id = request.match_info["task_id"]
         task = store.get(int(task_id)) if task_id.isdigit() else None
-        if not task or request[USER] not in (task.owner_id, task.assignee_id):
+        if not task or not store.can_touch(request[USER], task):
             raise web.HTTPNotFound(text='{"error": "Задача не найдена"}', content_type="application/json")
         return task
 
@@ -255,6 +256,26 @@ def build_app(
             "lists": store.lists_of(request[USER], now()),
         })
 
+    async def share_list(request: web.Request) -> web.Response:
+        """{"user_id": ..., "on": true|false}: the owner opens or closes a list
+        to someone; a member can leave ({"user_id": themselves, "on": false})."""
+        user_id, data = request[USER], await body(request)
+        list_id_ = request.match_info["list_id"]
+        whom, on = data.get("user_id"), data.get("on")
+        if not list_id_.isdigit() or not valid_person(whom) or not isinstance(on, bool):
+            return error(400, "Непонятно, кому открыть список")
+        lst = next((lst for lst in store.lists_of(user_id, now()) if lst["id"] == int(list_id_)), None)
+        if lst is None:
+            return error(404, "Нет такого списка")
+        if on:
+            if lst["owner_id"] != user_id:
+                return error(403, "Открыть список может только тот, кто его создал")
+            if store.share_list(lst["id"], user_id, whom):
+                await tell(tg, whom, views.shared_list(lst["name"], settings.allowed[user_id]))
+        elif not store.unshare_list(lst["id"], user_id, whom) and whom in lst["members"]:
+            return error(403, "Закрыть список для другого может только тот, кто его создал")
+        return web.json_response({"lists": store.lists_of(user_id, now())})
+
     async def add_list(request: web.Request) -> web.Response:
         data = await body(request)
         name = clean_text(data.get("name"))
@@ -272,7 +293,7 @@ def build_app(
         elif request.query.get("status") == DONE:
             tasks = store.done_for(user_id)
         else:
-            tasks = store.open_for(user_id) + store.open_asked_by(user_id)
+            tasks = store.open_for(user_id) + store.open_asked_by(user_id) + store.open_shared(user_id)
         names = store.list_names()
         return web.json_response({"tasks": [task_json(t, names) for t in tasks], "now": now()})
 
@@ -305,12 +326,12 @@ def build_app(
                 return error(422, "Не понял, что напомнить")
             text, due_at, repeat = result.text, result.due_at, result.repeat
             for_whom = assignee_id(settings, user_id, result.assignee)
-            in_list, someday = list_id(store, user_id, result.list_name), result.someday
+            in_list, someday = list_id(store, user_id, result.list_name, settings.allowed), result.someday
             important = important or result.important
         task = store.add(
             user_id, for_whom, text, due_at, now(), repeat if due_at is not None else None, in_list, someday, important,
         )
-        await created(tg, settings, task, now())
+        await created(tg, settings, task, now(), store)
         return web.json_response({"task": tj(task)}, status=201)
 
     async def edit_task(request: web.Request) -> web.Response:
@@ -462,6 +483,7 @@ def build_app(
         web.post("/api/tasks/{task_id}/reopen", reopen),
         web.post("/api/tasks/{task_id}/snooze", snooze),
         web.post("/api/lists", add_list),
+        web.post("/api/lists/{list_id}/share", share_list),
         web.post("/api/push/subscribe", subscribe),
         web.post("/api/push/unsubscribe", unsubscribe),
         web.get("/health", health),

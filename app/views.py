@@ -20,7 +20,8 @@ HELP = (
     "Чтобы перенести, ответь на сообщение о задаче: <i>через 2 часа</i>, <i>в субботу</i>.\n\n"
     "/list — все задачи по разделам\n"
     "/review — разобрать входящие и «когда-нибудь» (бот сам предложит в воскресенье)\n"
-    "/lists — списки, /newlist Название — новый список"
+    "/lists — списки, /newlist Название — новый список\n"
+    "/share Покупки Лена — открыть список, /unshare — закрыть"
 )
 LIMIT_REACHED = "На сегодня лимит разборов исчерпан, завтра снова заработает. Время можно выбрать кнопками."
 PICK_WITH_BUTTONS = "ИИ сейчас не отвечает, не могу разобрать время. Выбери кнопкой выше или попробуй через минуту."
@@ -107,6 +108,14 @@ def assigned(task: Task, owner: str, tz: ZoneInfo, now: int) -> tuple[str, Butto
     return text, [[("🕐 Другое время", f"edit:{task.id}"), ("🗑 Удалить", f"del:{task.id}")]]
 
 
+def added_to_shared(task: Task, list_name: str, who: str) -> str:
+    return f"🗂 {esc(who)} → «{esc(list_name)}»: {esc(task.text)}"
+
+
+def shared_list(list_name: str, owner: str) -> str:
+    return f"🗂 {esc(owner)} открыл(а) тебе список «{esc(list_name)}»: его задачи теперь видны и тебе."
+
+
 def closed_by(task: Task, who: str, status: str) -> str:
     """To the person who asked: the other one closed it."""
     what = "сделано" if status == "done" else "удалено"
@@ -149,10 +158,12 @@ MAX_LISTED = 25
 
 def task_list(
     tasks: list[Task], asked: list[Task], tz: ZoneInfo, now: int, names: dict[int, str],
-    list_names: dict[int, str] | None = None,
+    list_names: dict[int, str] | None = None, shared: list[Task] | None = None,
 ) -> tuple[str, Buttons]:
-    """By section: timed, the inbox, "когда-нибудь", then asked of others."""
-    if not tasks and not asked:
+    """By section: timed, the inbox, "когда-нибудь", asked of others, then
+    other people's tasks in shared lists."""
+    shared = shared or []
+    if not tasks and not asked and not shared:
         return "Ничего не запланировано. Напиши, что напомнить.", []
     list_names = list_names or {}
     sections = [
@@ -160,6 +171,7 @@ def task_list(
         ("📥 <b>Входящие</b>", [t for t in tasks if t.due_at is None and not t.someday]),
         ("💭 <b>Когда-нибудь</b>", [t for t in tasks if t.due_at is None and t.someday]),
         ("👥 <b>Попросил других</b>", asked),
+        ("🗂 <b>В общих списках</b>", shared),
     ]
     lines: list[str] = []
     buttons: Buttons = []
@@ -182,17 +194,25 @@ def task_list(
             lines.append(f"{n}. {_star(task)}{esc(task.text)}{_progress(task)}{whom}{asker}{when}{_repeat(task)}{tag}")
             # ":l": pressed in the list, which then redraws itself.
             buttons.append([(f"✅ {n}", f"done:{task.id}:l"), (f"🕐 {n}", f"edit:{task.id}"), (f"🗑 {n}", f"del:{task.id}:l")])
-    total = len(tasks) + len(asked)
+    total = len(tasks) + len(asked) + len(shared)
     if total > MAX_LISTED:
         lines.append(f"\n…и ещё {total - MAX_LISTED} — все в приложении.")
     return "\n".join(lines), buttons
 
 
-def lists_view(lists: list[dict], counts: dict[int, int]) -> str:
+def lists_view(lists: list[dict], counts: dict[int, int], user_id: int, names: dict[int, str]) -> str:
     lines = ["🗂 <b>Списки</b>"]
     for lst in lists:
-        lines.append(f"• {esc(lst['name'])} — {counts.get(lst['id'], 0)}")
-    lines.append("\nНовый: /newlist Название. Список подбирается сам по смыслу задачи.")
+        people = ""
+        if lst["owner_id"] != user_id:
+            people = f" <i>(список {esc(names.get(lst['owner_id'], '?'))})</i>"
+        elif lst["members"]:
+            people = " <i>(+ " + ", ".join(esc(names.get(m, "?")) for m in lst["members"]) + ")</i>"
+        lines.append(f"• {esc(lst['name'])}{people} — {counts.get(lst['id'], 0)}")
+    lines.append(
+        "\nНовый: /newlist Название. Список подбирается сам по смыслу задачи."
+        "\nОткрыть список: /share Покупки Лена, закрыть: /unshare Покупки Лена."
+    )
     return "\n".join(lines)
 
 

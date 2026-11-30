@@ -51,6 +51,12 @@ CREATE TABLE IF NOT EXISTS lists (
     created_at INTEGER NOT NULL,
     UNIQUE (owner_id, name COLLATE NOCASE)
 );
+-- Who else a list is shared with: they see its tasks and can tick them off.
+CREATE TABLE IF NOT EXISTS list_members (
+    list_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    PRIMARY KEY (list_id, user_id)
+);
 
 CREATE TABLE IF NOT EXISTS ai_usage (
     user_id       INTEGER NOT NULL,
@@ -264,14 +270,39 @@ class Store:
         )
         return cur.rowcount > 0
 
+    def _mine_or_shared(self, user_id: int) -> tuple[str, list]:
+        """A WHERE part: tasks I do, asked for, or that sit in a list shared with me."""
+        shared = sorted(self.shared_list_ids(user_id))
+        marks = ", ".join("?" * len(shared)) or "NULL"
+        return f"(assignee_id = ? OR owner_id = ? OR list_id IN ({marks}))", [user_id, user_id, *shared]
+
     def done_for(self, user_id: int, limit: int = 50) -> list[Task]:
-        """Finished tasks someone did or asked for, latest first."""
+        """Finished tasks someone did or asked for (or in a shared list), latest first."""
+        where, args = self._mine_or_shared(user_id)
         rows = self.db.execute(
-            """SELECT * FROM tasks WHERE (assignee_id = ? OR owner_id = ?) AND status = ?
-               ORDER BY done_at DESC, id DESC LIMIT ?""",
-            (user_id, user_id, DONE, limit),
+            f"SELECT * FROM tasks WHERE {where} AND status = ? ORDER BY done_at DESC, id DESC LIMIT ?",
+            (*args, DONE, limit),
         )
         return [self._task(r) for r in rows]
+
+    def open_shared(self, user_id: int) -> list[Task]:
+        """Other people's open tasks in lists shared with me (or that I share)."""
+        shared = sorted(self.shared_list_ids(user_id))
+        if not shared:
+            return []
+        rows = self.db.execute(
+            f"""SELECT * FROM tasks WHERE status = ? AND assignee_id != ? AND owner_id != ?
+                    AND list_id IN ({", ".join("?" * len(shared))})
+                ORDER BY due_at IS NULL, due_at, id""",
+            (OPEN, user_id, user_id, *shared),
+        )
+        return [self._task(r) for r in rows]
+
+    def can_touch(self, user_id: int, task: Task) -> bool:
+        """Mine, asked by me, or in a list shared with me."""
+        return user_id in (task.owner_id, task.assignee_id) or (
+            task.list_id is not None and task.list_id in self.shared_list_ids(user_id)
+        )
 
     def set_repeat(self, task_id: int, repeat: str | None) -> bool:
         cur = self.db.execute(
@@ -346,14 +377,15 @@ class Store:
         return cur.rowcount > 0
 
     def search(self, user_id: int, query: str, limit: int = 50) -> list[Task]:
-        """Mine or asked by me, open or done, by text, notes or checklist."""
+        """Mine, asked by me or in a shared list, open or done, by text, notes or checklist."""
         like = "%" + query.casefold().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        where, args = self._mine_or_shared(user_id)
         rows = self.db.execute(
-            """SELECT * FROM tasks WHERE (assignee_id = ? OR owner_id = ?) AND status != ?
+            f"""SELECT * FROM tasks WHERE {where} AND status != ?
                    AND (fold(text) LIKE ? ESCAPE '\\' OR fold(notes) LIKE ? ESCAPE '\\'
                         OR fold(checklist) LIKE ? ESCAPE '\\')
                ORDER BY status = ? DESC, COALESCE(done_at, created_at) DESC LIMIT ?""",
-            (user_id, user_id, CANCELLED, like, like, like, OPEN, limit),
+            (*args, CANCELLED, like, like, like, OPEN, limit),
         )
         return [self._task(r) for r in rows]
 
@@ -378,24 +410,71 @@ class Store:
     # --- lists ------------------------------------------------------------
 
     def lists_of(self, user_id: int, now: int = 0) -> list[dict]:
-        """The person's lists, by name; the default ones the first time."""
-        rows = self.db.execute("SELECT id, name FROM lists WHERE owner_id = ? ORDER BY id", (user_id,)).fetchall()
-        if not rows:
+        """The person's own lists (the default ones the first time), then the
+        ones shared with them: {id, name, owner_id, members}."""
+        if not self.db.execute("SELECT 1 FROM lists WHERE owner_id = ? LIMIT 1", (user_id,)).fetchone():
             for name in DEFAULT_LISTS:
                 self.db.execute("INSERT OR IGNORE INTO lists (owner_id, name, created_at) VALUES (?, ?, ?)", (user_id, name, now))
-            rows = self.db.execute("SELECT id, name FROM lists WHERE owner_id = ? ORDER BY id", (user_id,)).fetchall()
-        return [dict(r) for r in rows]
+        rows = self.db.execute(
+            """SELECT id, name, owner_id FROM lists WHERE owner_id = ?
+               UNION ALL
+               SELECT l.id, l.name, l.owner_id FROM lists l JOIN list_members m ON m.list_id = l.id WHERE m.user_id = ?""",
+            (user_id, user_id),
+        ).fetchall()
+        members: dict[int, list[int]] = {}
+        ids = [r["id"] for r in rows]
+        if ids:
+            for list_id, member in self.db.execute(
+                f"SELECT list_id, user_id FROM list_members WHERE list_id IN ({', '.join('?' * len(ids))}) ORDER BY user_id", ids,
+            ):
+                members.setdefault(list_id, []).append(member)
+        own = sorted((r for r in rows if r["owner_id"] == user_id), key=lambda r: r["id"])
+        shared = sorted((r for r in rows if r["owner_id"] != user_id), key=lambda r: r["id"])
+        return [{**dict(r), "members": members.get(r["id"], [])} for r in own + shared]
+
+    def shared_list_ids(self, user_id: int) -> set[int]:
+        """Lists with more than one person in them, that this person is in."""
+        rows = self.db.execute(
+            """SELECT list_id FROM list_members WHERE user_id = ?
+               UNION SELECT m.list_id FROM list_members m JOIN lists l ON l.id = m.list_id WHERE l.owner_id = ?""",
+            (user_id, user_id),
+        )
+        return {row[0] for row in rows}
+
+    def list_members(self, list_id: int) -> list[int]:
+        """Everyone in a list: the owner first."""
+        row = self.db.execute("SELECT owner_id FROM lists WHERE id = ?", (list_id,)).fetchone()
+        if not row:
+            return []
+        others = [r[0] for r in self.db.execute("SELECT user_id FROM list_members WHERE list_id = ? ORDER BY user_id", (list_id,))]
+        return [row[0], *others]
+
+    def share_list(self, list_id: int, by: int, user_id: int) -> bool:
+        """Only the owner shares; True if it's new for that person."""
+        if user_id == by or not self.db.execute("SELECT 1 FROM lists WHERE id = ? AND owner_id = ?", (list_id, by)).fetchone():
+            return False
+        cur = self.db.execute("INSERT OR IGNORE INTO list_members (list_id, user_id) VALUES (?, ?)", (list_id, user_id))
+        return cur.rowcount > 0
+
+    def unshare_list(self, list_id: int, by: int, user_id: int) -> bool:
+        """The owner removes anyone; a member can leave."""
+        owner = self.db.execute("SELECT owner_id FROM lists WHERE id = ?", (list_id,)).fetchone()
+        if not owner or by not in (owner[0], user_id):
+            return False
+        cur = self.db.execute("DELETE FROM list_members WHERE list_id = ? AND user_id = ?", (list_id, user_id))
+        return cur.rowcount > 0
 
     def add_list(self, user_id: int, name: str, now: int) -> dict | None:
         """The new list, or the existing one by that name; None if there are too many."""
         name = " ".join(name.split())[:MAX_LIST_NAME]
-        existing = [lst for lst in self.lists_of(user_id, now) if lst["name"].casefold() == name.casefold()]
+        own = [lst for lst in self.lists_of(user_id, now) if lst["owner_id"] == user_id]
+        existing = [lst for lst in own if lst["name"].casefold() == name.casefold()]
         if existing:
             return existing[0]
-        if not name or len(self.lists_of(user_id, now)) >= MAX_LISTS:
+        if not name or len(own) >= MAX_LISTS:
             return None
         cur = self.db.execute("INSERT INTO lists (owner_id, name, created_at) VALUES (?, ?, ?)", (user_id, name, now))
-        return {"id": cur.lastrowid, "name": name}
+        return {"id": cur.lastrowid, "name": name, "owner_id": user_id, "members": []}
 
     def list_name(self, list_id: int | None) -> str | None:
         if list_id is None:
@@ -415,10 +494,14 @@ class Store:
         return {row[0]: row[1] for row in rows}
 
     def list_of(self, user_id: int, list_id: object) -> bool:
-        """Whether list_id is one of the person's lists."""
+        """Whether list_id is one of the person's lists, own or shared with them."""
         if not isinstance(list_id, int) or isinstance(list_id, bool):
             return False
-        return self.db.execute("SELECT 1 FROM lists WHERE id = ? AND owner_id = ?", (list_id, user_id)).fetchone() is not None
+        if self.db.execute("SELECT 1 FROM lists WHERE id = ? AND owner_id = ?", (list_id, user_id)).fetchone():
+            return True
+        return self.db.execute(
+            "SELECT 1 FROM list_members WHERE list_id = ? AND user_id = ?", (list_id, user_id)
+        ).fetchone() is not None
 
     # --- web logins -------------------------------------------------------
 

@@ -24,7 +24,7 @@ export type Task = {
 
 export type ChecklistItem = { text: string; done: boolean };
 
-export type List = { id: number; name: string };
+export type List = { id: number; name: string; owner_id: number; members: number[] };
 
 export type Repeat = "daily" | "weekdays" | "weekly" | "monthly";
 
