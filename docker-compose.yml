@@ -7,7 +7,8 @@ services:
       - ./data:/app/data
     # The VPS has 1 GB and no swap, shared with expense-tracker, tg-assistant
     # and greek-cards. One Python process: bot, scheduler and web server.
-    mem_limit: 150m
+    # ~105 MB right after start (anthropic, pydantic, cryptography for push).
+    mem_limit: 200m
     # The docker default keeps logs forever.
     logging:
       driver: json-file

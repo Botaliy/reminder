@@ -3,8 +3,8 @@ from types import SimpleNamespace
 
 from app.bot import Bot
 from app.db import CANCELLED, DONE, OPEN
-from app.parse import Parsed, Parser
-from tests.conftest import ME, STRANGER, WIFE, Clock, FakeMessages, FakeTelegram, ts
+from app.parse import Parser
+from tests.conftest import parsed, ME, STRANGER, WIFE, Clock, FakeMessages, FakeTelegram, ts
 
 NOW = ts("2026-11-30 14:00")
 
@@ -43,7 +43,7 @@ def test_strangers_get_nothing(store, settings):
 
 
 def test_task_with_a_time(store, settings):
-    bot, tg, _ = make(store, settings, Parsed(is_task=True, text="позвонить в банк", due="2026-12-01T10:00"))
+    bot, tg, _ = make(store, settings, parsed(is_task=True, text="позвонить в банк", due="2026-12-01T10:00"))
     say(bot, ME, "завтра в 10 позвонить в банк")
     [task] = store.open_for(ME)
     assert (task.text, task.due_at, task.next_at) == ("позвонить в банк", ts("2026-12-01 10:00"), ts("2026-12-01 10:00"))
@@ -53,8 +53,8 @@ def test_task_with_a_time(store, settings):
 def test_task_without_a_time_asks_when_and_takes_a_typed_answer(store, settings):
     bot, tg, messages = make(
         store, settings,
-        Parsed(is_task=True, text="купить фильтр", due=None),
-        Parsed(is_task=True, text="купить фильтр", due="2026-12-04T18:00"),
+        parsed(is_task=True, text="купить фильтр", due=None),
+        parsed(is_task=True, text="купить фильтр", due="2026-12-04T18:00"),
     )
     say(bot, ME, "купить фильтр")
     assert tg.sent[0]["text"].startswith("Когда напомнить: купить фильтр?")
@@ -68,9 +68,9 @@ def test_task_without_a_time_asks_when_and_takes_a_typed_answer(store, settings)
 def test_an_answer_without_a_time_is_a_new_task(store, settings):
     bot, tg, _ = make(
         store, settings,
-        Parsed(is_task=True, text="купить фильтр", due=None),
-        Parsed(is_task=False, text="купить фильтр", due=None),
-        Parsed(is_task=True, text="позвонить маме", due="2026-11-30T19:00"),
+        parsed(is_task=True, text="купить фильтр", due=None),
+        parsed(is_task=False, text="купить фильтр", due=None),
+        parsed(is_task=True, text="позвонить маме", due="2026-11-30T19:00"),
     )
     say(bot, ME, "купить фильтр")
     say(bot, ME, "вечером позвонить маме")
@@ -134,7 +134,7 @@ def test_snooze(store, settings):
 
 def test_daily_limit(store, settings):
     settings.ai_daily_per_user = 1
-    bot, tg, messages = make(store, settings, Parsed(is_task=True, text="a", due="2026-12-01T10:00"))
+    bot, tg, messages = make(store, settings, parsed(is_task=True, text="a", due="2026-12-01T10:00"))
     say(bot, ME, "завтра в 10 a")
     say(bot, ME, "завтра в 11 b")
     assert len(messages.calls) == 1

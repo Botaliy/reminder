@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 OPEN, DONE, CANCELLED = "open", "done", "cancelled"
+# How a task comes back after "done" (app.times.next_occurrence); NULL = once.
+REPEATS = ("daily", "weekdays", "weekly", "monthly")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -27,7 +29,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     msg_id      INTEGER,                    -- the last reminder message, to tidy it up
     status      TEXT    NOT NULL DEFAULT 'open',
     created_at  INTEGER NOT NULL,
-    done_at     INTEGER
+    done_at     INTEGER,
+    repeat      TEXT                        -- one of REPEATS; NULL = once
 );
 CREATE INDEX IF NOT EXISTS tasks_due ON tasks (status, next_at);
 CREATE INDEX IF NOT EXISTS tasks_assignee ON tasks (assignee_id, status);
@@ -54,7 +57,27 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL
 );
+
+-- Browsers that get reminders as push notifications (the PWA).
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    endpoint   TEXT    PRIMARY KEY,
+    user_id    INTEGER NOT NULL,
+    p256dh     TEXT    NOT NULL,
+    auth       TEXT    NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+-- Whose morning digest went out which day.
+CREATE TABLE IF NOT EXISTS digests (
+    user_id INTEGER NOT NULL,
+    day     TEXT    NOT NULL,
+    PRIMARY KEY (user_id, day)
+);
 """
+
+# Columns added after the first release: (table, column, definition).
+MIGRATIONS = [("tasks", "repeat", "TEXT")]
+MAX_SUBSCRIPTIONS_PER_USER = 10
 
 LOGIN_SECONDS = 10 * 60
 SESSION_SECONDS = 180 * 24 * 3600
@@ -79,6 +102,7 @@ class Task:
     status: str
     created_at: int
     done_at: int | None
+    repeat: str | None = None
 
 
 class Store:
@@ -88,15 +112,22 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        for table, column, definition in MIGRATIONS:
+            columns = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
+            if column not in columns:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     @staticmethod
     def _task(row: sqlite3.Row) -> Task:
         return Task(**dict(row))
 
-    def add(self, owner_id: int, assignee_id: int, text: str, due_at: int | None, now: int) -> Task:
+    def add(
+        self, owner_id: int, assignee_id: int, text: str, due_at: int | None, now: int, repeat: str | None = None,
+    ) -> Task:
         cur = self.db.execute(
-            "INSERT INTO tasks (owner_id, assignee_id, text, due_at, next_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (owner_id, assignee_id, text, due_at, due_at, now),
+            """INSERT INTO tasks (owner_id, assignee_id, text, due_at, next_at, created_at, repeat)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (owner_id, assignee_id, text, due_at, due_at, now, repeat),
         )
         return self._task(self.db.execute("SELECT * FROM tasks WHERE id = ?", (cur.lastrowid,)).fetchone())
 
@@ -109,6 +140,15 @@ class Store:
         rows = self.db.execute(
             "SELECT * FROM tasks WHERE assignee_id = ? AND status = ? ORDER BY due_at IS NULL, due_at, id",
             (user_id, OPEN),
+        )
+        return [self._task(r) for r in rows]
+
+    def open_asked_by(self, user_id: int) -> list[Task]:
+        """Open tasks someone set for other people."""
+        rows = self.db.execute(
+            """SELECT * FROM tasks WHERE owner_id = ? AND assignee_id != ? AND status = ?
+               ORDER BY due_at IS NULL, due_at, id""",
+            (user_id, user_id, OPEN),
         )
         return [self._task(r) for r in rows]
 
@@ -133,7 +173,7 @@ class Store:
         )
         return cur.rowcount > 0
 
-    def sent(self, task_id: int, was_next_at: int, msg_id: int, next_at: int) -> bool:
+    def sent(self, task_id: int, was_next_at: int, msg_id: int | None, next_at: int) -> bool:
         """A reminder went out: schedule the next one.
 
         Only if the task is still where the scheduler found it: someone may
@@ -141,7 +181,9 @@ class Store:
         was being sent, and that must win, not be overwritten with a nag.
         """
         cur = self.db.execute(
-            "UPDATE tasks SET nags = nags + 1, msg_id = ?, next_at = ? WHERE id = ? AND status = ? AND next_at = ?",
+            # msg_id None: it went out as a push only, the last Telegram message stays.
+            """UPDATE tasks SET nags = nags + 1, msg_id = COALESCE(?, msg_id), next_at = ?
+               WHERE id = ? AND status = ? AND next_at = ?""",
             (msg_id, next_at, task_id, OPEN, was_next_at),
         )
         return cur.rowcount > 0
@@ -162,12 +204,47 @@ class Store:
         return cur.rowcount > 0
 
     def done_for(self, user_id: int, limit: int = 50) -> list[Task]:
-        """Finished tasks, latest first."""
+        """Finished tasks someone did or asked for, latest first."""
         rows = self.db.execute(
-            "SELECT * FROM tasks WHERE assignee_id = ? AND status = ? ORDER BY done_at DESC, id DESC LIMIT ?",
-            (user_id, DONE, limit),
+            """SELECT * FROM tasks WHERE (assignee_id = ? OR owner_id = ?) AND status = ?
+               ORDER BY done_at DESC, id DESC LIMIT ?""",
+            (user_id, user_id, DONE, limit),
         )
         return [self._task(r) for r in rows]
+
+    def set_repeat(self, task_id: int, repeat: str | None) -> bool:
+        cur = self.db.execute("UPDATE tasks SET repeat = ? WHERE id = ? AND status = ?", (repeat, task_id, OPEN))
+        return cur.rowcount > 0
+
+    def set_assignee(self, task_id: int, assignee_id: int) -> bool:
+        """Someone else gets the reminders now, from the start; the old reminder
+        message is in the previous person's chat, so it's forgotten."""
+        cur = self.db.execute(
+            "UPDATE tasks SET assignee_id = ?, next_at = due_at, nags = 0, msg_id = NULL WHERE id = ? AND status = ?",
+            (assignee_id, task_id, OPEN),
+        )
+        return cur.rowcount > 0
+
+    def advance(self, task_id: int, next_due: int, now: int) -> bool:
+        """A repeating task is done this time: a done copy goes to history and
+        the task itself moves to its next time."""
+        self.db.execute("BEGIN")
+        try:
+            cur = self.db.execute(
+                """INSERT INTO tasks (owner_id, assignee_id, text, due_at, nags, status, created_at, done_at)
+                   SELECT owner_id, assignee_id, text, due_at, nags, ?, created_at, ? FROM tasks
+                   WHERE id = ? AND status = ? AND repeat IS NOT NULL""",
+                (DONE, now, task_id, OPEN),
+            )
+            if cur.rowcount:
+                self.db.execute(
+                    "UPDATE tasks SET due_at = ?, next_at = ?, nags = 0 WHERE id = ?", (next_due, next_due, task_id)
+                )
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        return cur.rowcount > 0
 
     def set_text(self, task_id: int, text: str) -> bool:
         cur = self.db.execute("UPDATE tasks SET text = ? WHERE id = ? AND status = ?", (text, task_id, OPEN))
@@ -232,6 +309,37 @@ class Store:
 
     def end_sessions_of(self, user_id: int) -> int:
         return self.db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,)).rowcount
+
+    # --- push subscriptions -----------------------------------------------
+
+    def add_subscription(self, user_id: int, endpoint: str, p256dh: str, auth: str, now: int) -> bool:
+        """False if the person has too many browsers subscribed already."""
+        known = self.db.execute("SELECT 1 FROM push_subscriptions WHERE endpoint = ?", (endpoint,)).fetchone()
+        count = self.db.execute("SELECT COUNT(*) FROM push_subscriptions WHERE user_id = ?", (user_id,)).fetchone()[0]
+        if not known and count >= MAX_SUBSCRIPTIONS_PER_USER:
+            return False
+        self.db.execute(
+            """INSERT INTO push_subscriptions (endpoint, user_id, p256dh, auth, created_at) VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT (endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh,
+                   auth = excluded.auth""",
+            (endpoint, user_id, p256dh, auth, now),
+        )
+        return True
+
+    def subscriptions_of(self, user_id: int) -> list[dict]:
+        rows = self.db.execute("SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ?", (user_id,))
+        return [dict(r) for r in rows]
+
+    def drop_subscription(self, endpoint: str, user_id: int | None = None) -> None:
+        if user_id is None:
+            self.db.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))
+        else:
+            self.db.execute("DELETE FROM push_subscriptions WHERE endpoint = ? AND user_id = ?", (endpoint, user_id))
+
+    def mark_digest(self, user_id: int, day: str) -> bool:
+        """True the first time for this person and day."""
+        cur = self.db.execute("INSERT OR IGNORE INTO digests (user_id, day) VALUES (?, ?)", (user_id, day))
+        return cur.rowcount > 0
 
     # --- AI usage ---------------------------------------------------------
 

@@ -13,6 +13,7 @@ from app.bot import Bot
 from app.config import Settings
 from app.db import Store
 from app.parse import Parser
+from app.push import Push
 from app.scheduler import Scheduler
 from app.telegram import Telegram, TelegramError
 from app.web import build_app
@@ -43,9 +44,12 @@ async def main() -> None:
         await setup_bot(tg, settings)
 
         parser = Parser(api, settings.ai_model)
+        # Push needs the PWA, and the PWA needs its https address (also the VAPID contact).
+        push = Push(store, session, settings.data_dir / "vapid.pem", settings.web_url) if settings.web_url else None
         bot = Bot(tg, store, parser, settings)
-        scheduler = Scheduler(store, tg, settings)
-        runner = web.AppRunner(build_app(store, parser, tg, settings, bot_username), access_log=None)
+        scheduler = Scheduler(store, tg, settings, push=push)
+        app = build_app(store, parser, tg, settings, bot_username, push=push)
+        runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", settings.web_port).start()
         stop = asyncio.Event()

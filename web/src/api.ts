@@ -8,9 +8,28 @@ export type Task = {
   nags: number;
   created_at: number;
   done_at: number | null;
+  repeat: Repeat | null;
+  owner_id: number;
+  assignee_id: number;
 };
 
-export type Me = { id: number; name: string; bot: string };
+export type Repeat = "daily" | "weekdays" | "weekly" | "monthly";
+
+export const REPEAT_LABELS: Record<Repeat, string> = {
+  daily: "Каждый день",
+  weekdays: "По будням",
+  weekly: "Каждую неделю",
+  monthly: "Каждый месяц",
+};
+
+export type Me = {
+  id: number;
+  name: string;
+  bot: string;
+  people: { id: number; name: string }[];
+  /** VAPID key for push; null when the server has no push. */
+  push_key: string | null;
+};
 
 export class ApiError extends Error {
   constructor(

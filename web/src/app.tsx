@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { api, ApiError, type Task } from "./api";
+import { api, ApiError, REPEAT_LABELS, type Repeat, type Task } from "./api";
 import { fromInput, quickPicks, showDue, toInput } from "./format";
+import { disablePush, enablePush, pushState, type PushState } from "./push";
 import {
-  addTask, closeTask, doneTasks, editing, groups, logout, me, now, offline, openTasks, reopenTask,
-  saveTask, showTab, start, tab, toast,
+  addTask, type Changes, closeTask, doneTasks, editing, groups, logout, me, now, offline, openTasks, reopenTask,
+  saveTask, showTab, showToast, start, tab, toast,
 } from "./state";
 import { tgInitData } from "./telegram";
 
@@ -104,9 +105,12 @@ function Main() {
       <header class="top">
         <h1>Напоминания</h1>
         {!tgInitData() && me.value?.id !== 0 && (
-          <button class="link muted" onClick={() => confirm("Выйти из приложения на этом устройстве?") && logout()}>
-            Выйти
-          </button>
+          <div class="top-actions">
+            <PushToggle />
+            <button class="link muted" onClick={() => confirm("Выйти из приложения на этом устройстве?") && logout()}>
+              Выйти
+            </button>
+          </div>
         )}
       </header>
       {offline.value && <div class="offline">Нет связи — показываю, что было в прошлый раз</div>}
@@ -132,6 +136,52 @@ function Main() {
         </div>
       )}
     </div>
+  );
+}
+
+function personName(id: number): string {
+  return me.value?.people.find((p) => p.id === id)?.name ?? "?";
+}
+
+/** The bell: reminders as notifications on this device. */
+function PushToggle() {
+  const [state, setState] = useState<PushState | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    void pushState().then(setState);
+  }, []);
+  if (!me.value?.push_key || state === null || state === "unsupported") return null;
+
+  async function toggle() {
+    if (state === "install-first") {
+      alert("Чтобы получать уведомления на iPhone, открой эту страницу в Safari → «Поделиться» → «На экран «Домой»», и запусти приложение оттуда.");
+      return;
+    }
+    if (state === "denied") {
+      alert("Уведомления запрещены в настройках браузера для этого сайта. Разреши их там и нажми ещё раз.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const next = state === "on" ? await disablePush() : await enablePush(me.value!.push_key!);
+      setState(next);
+      showToast(next === "on" ? "Уведомления включены" : next === "off" ? "Уведомления выключены" : "Уведомления запрещены");
+    } catch {
+      showToast("Не получилось включить уведомления");
+    }
+    setBusy(false);
+  }
+
+  return (
+    <button
+      class={`bell ${state === "on" ? "on" : ""}`}
+      onClick={toggle}
+      disabled={busy}
+      title={state === "on" ? "Уведомления включены" : "Включить уведомления"}
+      aria-label={state === "on" ? "Выключить уведомления" : "Включить уведомления"}
+    >
+      {state === "on" ? "🔔" : "🔕"}
+    </button>
   );
 }
 
@@ -164,6 +214,13 @@ function OpenList() {
 
 function TaskRow({ task }: { task: Task }) {
   const overdue = task.due_at !== null && task.due_at <= now.value;
+  const myId = me.value?.id;
+  const people =
+    task.owner_id === myId && task.assignee_id !== myId
+      ? ` · → ${personName(task.assignee_id)}`
+      : task.owner_id !== myId
+        ? ` · просит ${personName(task.owner_id)}`
+        : "";
   return (
     <li class="task">
       <button class="check" aria-label="Готово" onClick={() => closeTask(task, "done")} />
@@ -172,6 +229,8 @@ function TaskRow({ task }: { task: Task }) {
         <span class={`when ${overdue ? "alert" : ""}`}>
           {task.due_at === null ? "без времени" : showDue(task.due_at, now.value)}
           {overdue && task.nags > 0 && " · напоминаю"}
+          {task.repeat && ` · 🔁 ${REPEAT_LABELS[task.repeat].toLowerCase()}`}
+          {people}
         </span>
       </button>
     </li>
@@ -232,7 +291,10 @@ function AddBar() {
 function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
   const [text, setText] = useState(task.text);
   const [due, setDue] = useState<number | null>(task.due_at);
+  const [repeat, setRepeat] = useState<Repeat | null>(task.repeat);
+  const [assignee, setAssignee] = useState(task.assignee_id);
   const [busy, setBusy] = useState(false);
+  const people = me.value?.people ?? [];
   const dialog = useRef<HTMLDivElement>(null);
   const close = () => (editing.value = null);
 
@@ -245,9 +307,11 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
   async function save(dueAt: number | null = due) {
     if (!text.trim()) return;
     setBusy(true);
-    const changes: { text?: string; due_at?: number | null } = {};
+    const changes: Changes = {};
     if (text.trim() !== task.text) changes.text = text.trim();
     if (dueAt !== task.due_at) changes.due_at = dueAt;
+    if (repeat !== task.repeat) changes.repeat = dueAt === null ? null : repeat;
+    if (assignee !== task.assignee_id) changes.assignee_id = assignee;
     if (Object.keys(changes).length === 0 || (await saveTask(task, changes))) close();
     setBusy(false);
   }
@@ -281,6 +345,33 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
             onInput={(e) => setDue(fromInput(e.currentTarget.value))}
           />
         </label>
+        <div class="field">
+          <span class="muted small">Повторять</span>
+          <div class="chips">
+            {([null, "daily", "weekdays", "weekly", "monthly"] as (Repeat | null)[]).map((r) => (
+              <button
+                key={r ?? "once"}
+                class={`chip small ${repeat === r ? "on" : ""}`}
+                onClick={() => setRepeat(r)}
+                disabled={busy || (r !== null && due === null)}
+              >
+                {r ? REPEAT_LABELS[r] : "Один раз"}
+              </button>
+            ))}
+          </div>
+        </div>
+        {people.length > 1 && (
+          <div class="field">
+            <span class="muted small">Кому напоминать</span>
+            <div class="chips">
+              {people.map((p) => (
+                <button key={p.id} class={`chip small ${assignee === p.id ? "on" : ""}`} onClick={() => setAssignee(p.id)} disabled={busy}>
+                  {p.id === me.value?.id ? "Мне" : p.name}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
         <div class="sheet-actions">
           <button class="button danger" onClick={() => (close(), closeTask(task, "delete"))} disabled={busy}>
             Удалить

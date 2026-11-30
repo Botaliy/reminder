@@ -1,5 +1,5 @@
 import { computed, signal } from "@preact/signals";
-import { api, ApiError, type Me, type Task } from "./api";
+import { api, ApiError, type Me, type Repeat, type Task } from "./api";
 import { haptic } from "./telegram";
 
 const SNAPSHOT_KEY = "reminders:tasks";
@@ -43,15 +43,18 @@ export const groups = computed(() => {
     return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
   };
   const today = day(t);
+  const myId = me.value?.id;
   const result: { title: string; tone?: "alert"; tasks: Task[] }[] = [
     { title: "Напоминаю", tone: "alert", tasks: [] },
     { title: "Сегодня", tasks: [] },
     { title: "Завтра", tasks: [] },
     { title: "Позже", tasks: [] },
     { title: "Без времени", tasks: [] },
+    { title: "Попросил других", tasks: [] },
   ];
   for (const task of openTasks.value) {
-    if (task.due_at === null) result[4].tasks.push(task);
+    if (task.assignee_id !== myId && task.owner_id === myId) result[5].tasks.push(task);
+    else if (task.due_at === null) result[4].tasks.push(task);
     else if (task.due_at <= t) result[0].tasks.push(task);
     else if (day(task.due_at) === today) result[1].tasks.push(task);
     else if (day(task.due_at) - today <= 86_400_000 * 1.5) result[2].tasks.push(task);
@@ -87,7 +90,7 @@ export async function start(): Promise<void> {
     else if (error instanceof ApiError && error.status === 0) {
       // Offline at launch: show the last known tasks rather than a login screen.
       offline.value = true;
-      me.value = { id: 0, name: "", bot: "" };
+      me.value = { id: 0, name: "", bot: "", people: [], push_key: null };
     } else failed(error);
   }
 }
@@ -119,7 +122,9 @@ export async function addTask(text: string): Promise<boolean> {
   }
 }
 
-export async function saveTask(task: Task, changes: { text?: string; due_at?: number | null }): Promise<boolean> {
+export type Changes = { text?: string; due_at?: number | null; repeat?: Repeat | null; assignee_id?: number };
+
+export async function saveTask(task: Task, changes: Changes): Promise<boolean> {
   try {
     const { task: saved } = await api<{ task: Task }>("PATCH", `tasks/${task.id}`, changes);
     setOpen(openTasks.value.map((t) => (t.id === saved.id ? saved : t)));
@@ -134,9 +139,15 @@ export async function closeTask(task: Task, how: "done" | "delete"): Promise<voi
   // Gone from the list at once; back if the server says no.
   setOpen(openTasks.value.filter((t) => t.id !== task.id));
   try {
-    await api("POST", `tasks/${task.id}/${how}`);
+    const { task: after } = await api<{ task: Task }>("POST", `tasks/${task.id}/${how}`);
     haptic("success");
-    showToast(how === "done" ? "Готово" : "Удалено", () => reopenTask(task));
+    if (after.status === "open") {
+      // A repeating task: done this time, back with its next time (no undo).
+      setOpen([...openTasks.value, after]);
+      showToast("Готово, до следующего раза");
+    } else {
+      showToast(how === "done" ? "Готово" : "Удалено", () => reopenTask(task));
+    }
   } catch (error) {
     setOpen([...openTasks.value, task]);
     failed(error);

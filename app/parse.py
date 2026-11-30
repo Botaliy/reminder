@@ -9,6 +9,7 @@ checks the time it got: in the future, not absurdly far.
 import datetime
 import logging
 from dataclasses import dataclass
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 import anthropic
@@ -33,6 +34,12 @@ SYSTEM = """Ты разбираешь короткие сообщения для
 - text: что сделать, коротко, без слов о времени и без «напомни»: «позвонить в банк», \
 «купить фильтр для воды». Язык сообщения сохраняй.
 - due: когда напомнить, местное время в формате YYYY-MM-DDTHH:MM, или null, если время не названо.
+- repeat: если просят повторять — "daily" (каждый день), "weekdays" (по будням), "weekly" \
+(каждую неделю или «каждый понедельник»), "monthly" (каждый месяц, «каждое 5-е число»); иначе null. \
+Для повторяющейся задачи due — ближайший раз; если время не названо, 09:00.
+- assignee: кому напомнить. Если просят напомнить другому человеку («напомни Лене», «скажи \
+Саше») — его имя ровно так, как оно написано в списке людей в запросе; если про себя или \
+человека нет в списке — null.
 
 Как считать due (текущее время дано в запросе):
 - «через 20 минут», «через 2 часа» — от текущего времени;
@@ -53,6 +60,9 @@ class Parsed(BaseModel):
     is_task: bool
     text: str
     due: str | None
+    # Required, nullable: structured output always fills every field.
+    repeat: Literal["daily", "weekdays", "weekly", "monthly"] | None
+    assignee: str | None
 
 
 @dataclass
@@ -60,6 +70,8 @@ class Result:
     is_task: bool
     text: str
     due_at: int | None  # None: no time given, or one that didn't make sense
+    repeat: str | None = None  # only with a due_at
+    assignee: str | None = None  # one of the names given, or None: the writer
     input_tokens: int = 0
     output_tokens: int = 0
 
@@ -95,10 +107,15 @@ class Parser:
         self.api = api
         self.model = model
 
-    async def parse(self, message: str, tz: ZoneInfo, now: int, task_for_when: str | None = None) -> Result:
+    async def parse(
+        self, message: str, tz: ZoneInfo, now: int, task_for_when: str | None = None, people: list[str] | None = None,
+    ) -> Result:
         """A new task from a message, or — with task_for_when — only the time
-        for an existing one ("когда напомнить?" -> "в пятницу вечером")."""
+        for an existing one ("когда напомнить?" -> "в пятницу вечером").
+        people: the others a task can be for, by name."""
         parts = [now_line(now, tz)]
+        if people and not task_for_when:
+            parts.append("Люди, кому можно поручить: " + ", ".join(people) + ".")
         if task_for_when:
             parts.append(WHEN_HINT.format(task=task_for_when))
         parts.append(f"<message>{message[:MAX_INPUT_CHARS]}</message>")
@@ -120,10 +137,14 @@ class Parser:
             log.warning("No answer from the AI: %s", response.stop_reason)
             raise ParseError
         text = " ".join(parsed.text.split())[:MAX_TEXT_CHARS]
+        due_at = due_to_ts(parsed.due, tz, now)
+        assignee = next((p for p in people or [] if parsed.assignee and p.lower() == parsed.assignee.strip().lower()), None)
         return Result(
             is_task=parsed.is_task and bool(text),
             text=text,
-            due_at=due_to_ts(parsed.due, tz, now),
+            due_at=due_at,
+            repeat=parsed.repeat if due_at is not None else None,
+            assignee=assignee,
             input_tokens=response.usage.input_tokens,
             output_tokens=response.usage.output_tokens,
         )

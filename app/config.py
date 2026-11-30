@@ -25,6 +25,9 @@ class Settings(BaseSettings):
     quiet_start: int = 23
     quiet_end: int = 8
 
+    # The morning list of the day's tasks, at this local hour; -1 = none.
+    digest_hour: int = 9
+
     data_dir: Path = Path("data")
 
     # The web app: its public https address (the bot's menu button opens it as a

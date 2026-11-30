@@ -26,10 +26,11 @@ from urllib.parse import parse_qsl
 
 from aiohttp import web
 
-from app.actions import LimitReached, close_task, read_message
+from app.actions import LimitReached, assignee_id, close_task, created, read_message
 from app.config import Settings
-from app.db import CANCELLED, DONE, OPEN, Store, Task
+from app.db import CANCELLED, DONE, OPEN, REPEATS, Store, Task
 from app.parse import MAX_TEXT_CHARS, ParseError, Parser
+from app.push import Push, endpoint_ok, keys_ok
 from app.telegram import Telegram
 
 log = logging.getLogger("reminders.web")
@@ -37,6 +38,7 @@ log = logging.getLogger("reminders.web")
 COOKIE = "session"
 MAX_INIT_DATA_AGE = 24 * 3600
 MAX_AHEAD_SECONDS = 5 * 365 * 24 * 3600
+MAX_SNOOZE_MINUTES = 24 * 60
 DIST = Path(__file__).resolve().parent.parent / "web" / "dist"
 
 USER = web.RequestKey("user", int)
@@ -69,6 +71,7 @@ def task_json(task: Task) -> dict:
     return {
         "id": task.id, "text": task.text, "due_at": task.due_at, "status": task.status,
         "nags": task.nags, "created_at": task.created_at, "done_at": task.done_at,
+        "repeat": task.repeat, "owner_id": task.owner_id, "assignee_id": task.assignee_id,
     }
 
 
@@ -78,7 +81,7 @@ def error(status: int, message: str) -> web.Response:
 
 def build_app(
     store: Store, parser: Parser, tg: Telegram, settings: Settings, bot_username: str,
-    clock: Callable[[], float] = time.time, dist: Path = DIST,
+    clock: Callable[[], float] = time.time, dist: Path = DIST, push: Push | None = None,
 ) -> web.Application:
     def now() -> int:
         return int(clock())
@@ -181,12 +184,26 @@ def build_app(
 
     # --- tasks ------------------------------------------------------------
 
+    def valid_repeat(value: object) -> bool:
+        return value is None or value in REPEATS
+
+    def valid_person(value: object) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value in settings.allowed
+
     async def me(request: web.Request) -> web.Response:
-        return web.json_response({"id": request[USER], "name": settings.allowed[request[USER]], "bot": bot_username})
+        return web.json_response({
+            "id": request[USER], "name": settings.allowed[request[USER]], "bot": bot_username,
+            "people": [{"id": uid, "name": name} for uid, name in settings.allowed.items()],
+            "push_key": push.public_key if push else None,
+        })
 
     async def list_tasks(request: web.Request) -> web.Response:
+        """Open: mine and the ones I asked others for; done: either."""
         user_id = request[USER]
-        tasks = store.done_for(user_id) if request.query.get("status") == DONE else store.open_for(user_id)
+        if request.query.get("status") == DONE:
+            tasks = store.done_for(user_id)
+        else:
+            tasks = store.open_for(user_id) + store.open_asked_by(user_id)
         return web.json_response({"tasks": [task_json(t) for t in tasks], "now": now()})
 
     async def add_task(request: web.Request) -> web.Response:
@@ -196,6 +213,9 @@ def build_app(
         text = clean_text(data.get("text"))
         if text is None:
             return error(400, "Пустая задача")
+        repeat, for_whom = data.get("repeat"), data.get("assignee_id", user_id)
+        if not valid_repeat(repeat) or not valid_person(for_whom):
+            return error(400, "Непонятно, кому или как повторять")
         if "due_at" in data:
             ok, due_at = valid_due(data["due_at"])
             if not ok:
@@ -209,8 +229,10 @@ def build_app(
                 return error(503, "Не получилось разобрать, попробуй ещё раз")
             if not result.is_task:
                 return error(422, "Не понял, что напомнить")
-            text, due_at = result.text, result.due_at
-        task = store.add(user_id, user_id, text, due_at, now())
+            text, due_at, repeat = result.text, result.due_at, result.repeat
+            for_whom = assignee_id(settings, user_id, result.assignee)
+        task = store.add(user_id, for_whom, text, due_at, now(), repeat if due_at is not None else None)
+        await created(tg, settings, task, now())
         return web.json_response({"task": task_json(task)}, status=201)
 
     async def edit_task(request: web.Request) -> web.Response:
@@ -228,13 +250,56 @@ def build_app(
                 return error(400, "Это время не подходит")
             if due_at != task.due_at:
                 store.set_due(task.id, due_at)
+        if "repeat" in data:
+            if not valid_repeat(data["repeat"]):
+                return error(400, "Непонятно, как повторять")
+            store.set_repeat(task.id, data["repeat"])
+        if "assignee_id" in data and data["assignee_id"] != task.assignee_id:
+            if not valid_person(data["assignee_id"]):
+                return error(400, "Нет такого человека")
+            store.set_assignee(task.id, data["assignee_id"])
+            moved = store.get(task.id)
+            if moved:
+                await created(tg, settings, moved, now())
+        fresh = store.get(task.id)
+        if fresh and fresh.repeat and fresh.due_at is None:
+            store.set_repeat(task.id, None)  # a repeat needs a time to repeat from
         return web.json_response({"task": task_json(store.get(task.id))})
 
     async def finish(request: web.Request, status: str) -> web.Response:
         task = own_task(request)
         if task.status == OPEN:
-            await close_task(store, tg, task, status, now())
+            await close_task(store, tg, settings, task, status, now(), by=request[USER])
         return web.json_response({"task": task_json(store.get(task.id))})
+
+    async def snooze(request: web.Request) -> web.Response:
+        """From the push notification's "+15 мин"."""
+        task, data = own_task(request), await body(request)
+        minutes = data.get("minutes")
+        if not isinstance(minutes, int) or isinstance(minutes, bool) or not 0 < minutes <= MAX_SNOOZE_MINUTES:
+            return error(400, "Непонятно, на сколько отложить")
+        store.snooze(task.id, now() + minutes * 60)
+        return web.json_response({"task": task_json(store.get(task.id))})
+
+    # --- push -------------------------------------------------------------
+
+    async def subscribe(request: web.Request) -> web.Response:
+        """The browser's PushSubscription, as JSON."""
+        data = await body(request)
+        if push is None:
+            return error(404, "Уведомления не настроены")
+        if not endpoint_ok(data.get("endpoint")) or not keys_ok(data.get("keys")):
+            return error(400, "Странная подписка")
+        keys = data["keys"]
+        if not store.add_subscription(request[USER], data["endpoint"], keys["p256dh"], keys["auth"], now()):
+            return error(429, "Слишком много устройств с уведомлениями")
+        return web.json_response({"ok": True})
+
+    async def unsubscribe(request: web.Request) -> web.Response:
+        data = await body(request)
+        if isinstance(data.get("endpoint"), str):
+            store.drop_subscription(data["endpoint"], request[USER])
+        return web.json_response({"ok": True})
 
     async def done(request: web.Request) -> web.Response:
         return await finish(request, DONE)
@@ -281,6 +346,9 @@ def build_app(
         web.post("/api/tasks/{task_id}/done", done),
         web.post("/api/tasks/{task_id}/delete", delete),
         web.post("/api/tasks/{task_id}/reopen", reopen),
+        web.post("/api/tasks/{task_id}/snooze", snooze),
+        web.post("/api/push/subscribe", subscribe),
+        web.post("/api/push/unsubscribe", unsubscribe),
         web.get("/health", health),
         web.get("/{path:.*}", page),
     ])

@@ -19,7 +19,7 @@ from app.parse import Result
 from app.times import at_hour
 from app.web import build_app
 
-ME = 1
+ME, WIFE = 1, 2
 
 
 class FakeParser:
@@ -33,16 +33,19 @@ class FakeParser:
             due = at_hour(now, tz, 10, days=1)
         elif "через час" in message:
             due = now + 3600
-        return Result(is_task=True, text=text, due_at=due)
+        return Result(is_task=True, text=text, due_at=due, repeat="daily" if "каждый день" in message else None)
 
 
 class FakeTelegram:
     async def edit(self, *args, **kwargs):
         pass
 
+    async def send(self, *args, **kwargs):
+        return 1
+
 
 async def main() -> None:
-    settings = Settings(bot_token="dev", anthropic_api_key="dev", users=f"{ME}:Я", cookie_secure=False, _env_file=None)
+    settings = Settings(bot_token="dev", anthropic_api_key="dev", users=f"{ME}:Я,{WIFE}:Лена", cookie_secure=False, _env_file=None)
     store = Store(":memory:")
     now = int(time.time())
     tz = settings.tz
@@ -52,6 +55,9 @@ async def main() -> None:
     store.add(ME, ME, "Оплатить интернет", at_hour(now, tz, 10, days=1), now)
     store.add(ME, ME, "Записаться к стоматологу", at_hour(now, tz, 9, days=4), now)
     store.add(ME, ME, "Купить фильтр для воды", None, now)
+    store.add(ME, ME, "Вынести мусор", at_hour(now, tz, 9, days=7), now, repeat="weekly")
+    store.add(ME, WIFE, "Забрать посылку", at_hour(now, tz, 18, days=1), now)
+    store.add(WIFE, ME, "Купить молоко", at_hour(now, tz, 20), now)
     done = store.add(ME, ME, "Вынести мусор", None, now - 7200)
     store.finish(done.id, "done", now - 3600)
 

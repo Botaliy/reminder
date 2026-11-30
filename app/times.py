@@ -74,3 +74,41 @@ def after_quiet_hours(ts: int, tz: ZoneInfo, start: int, end: int) -> int:
     if wake <= moment:
         wake = datetime.datetime.combine(moment.date() + datetime.timedelta(days=1), datetime.time(end), tz)
     return to_ts(wake)
+
+
+REPEAT_LABELS = {
+    "daily": "каждый день",
+    "weekdays": "по будням",
+    "weekly": "каждую неделю",
+    "monthly": "каждый месяц",
+}
+
+
+def _step(moment: datetime.datetime, repeat: str, anchor_day: int) -> datetime.datetime:
+    if repeat == "daily":
+        return moment + datetime.timedelta(days=1)
+    if repeat == "weekdays":
+        moment += datetime.timedelta(days=1)
+        while moment.weekday() >= 5:
+            moment += datetime.timedelta(days=1)
+        return moment
+    if repeat == "weekly":
+        return moment + datetime.timedelta(days=7)
+    # monthly: the same day of the month, or the month's last day if it's shorter
+    year, month = (moment.year + 1, 1) if moment.month == 12 else (moment.year, moment.month + 1)
+    last = (datetime.date(year + (month == 12), month % 12 + 1, 1) - datetime.timedelta(days=1)).day
+    return moment.replace(year=year, month=month, day=min(anchor_day, last))
+
+
+def next_occurrence(due_at: int, repeat: str, tz: ZoneInfo, after: int) -> int:
+    """The repeat's first time later than `after`, at the same wall-clock time
+    as due_at (10:00 stays 10:00 across daylight saving)."""
+    start = local(due_at, tz)
+    # Wall time without the zone: stepping by days must not drift an hour at DST.
+    moment = start.replace(tzinfo=None)
+    for _ in range(5000):  # ~13 years of days: plenty, and never an endless loop
+        moment = _step(moment, repeat, start.day)
+        ts = to_ts(moment.replace(tzinfo=tz))
+        if ts > after:
+            return ts
+    raise ValueError(f"No next time for {repeat!r} from {due_at}")

@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from app import views
-from app.actions import LimitReached, close_task, closed_view, read_message
+from app.actions import LimitReached, assignee_id, close_task, created, read_message
 from app.config import Settings
 from app.db import CANCELLED, DONE, OPEN, Store, Task
 from app.parse import ParseError, Parser, Result
@@ -119,6 +119,8 @@ class Bot:
                     return
                 if result.due_at is not None:
                     self.store.set_due(task.id, result.due_at)
+                    if result.repeat:
+                        self.store.set_repeat(task.id, result.repeat)
                     await self.send_planned(user_id, task.id, now)
                     return
                 # No time in the answer: it's not an answer, it's a new task.
@@ -131,7 +133,9 @@ class Bot:
                 user_id, "Не понял, что напомнить. Например: <i>завтра в 10 позвонить в банк</i>.",
             )
             return
-        task = self.store.add(user_id, user_id, result.text, result.due_at, now)
+        for_whom = assignee_id(self.settings, user_id, result.assignee)
+        task = self.store.add(user_id, for_whom, result.text, result.due_at, now, result.repeat)
+        await created(self.tg, self.settings, task, now)
         if task.due_at is None:
             await self.ask_when(user_id, task, now)
         else:
@@ -155,11 +159,16 @@ class Bot:
     async def send_planned(self, user_id: int, task_id: int, now: int) -> None:
         task = self.store.get(task_id)
         if task:
-            text, buttons = views.planned(task, self.tz, now)
+            text, buttons = views.planned(task, self.tz, now, self.settings.allowed)
             await self.tg.send(user_id, text, buttons)
 
+    def list_view(self, user_id: int):
+        return views.task_list(
+            self.store.open_for(user_id), self.store.open_asked_by(user_id), self.tz, self.now(), self.settings.allowed,
+        )
+
     async def send_list(self, user_id: int) -> None:
-        text, buttons = views.task_list(self.store.open_for(user_id), self.tz, self.now())
+        text, buttons = self.list_view(user_id)
         await self.tg.send(user_id, text, buttons)
 
     # --- buttons ----------------------------------------------------------
@@ -192,12 +201,14 @@ class Bot:
 
         if action in ("done", "del"):
             status = DONE if action == "done" else CANCELLED
-            await close_task(self.store, self.tg, task, status, now, skip_msg=message_id)
+            # Message ids are per chat: the live reminder is in the assignee's.
+            skip = message_id if user_id == task.assignee_id else None
+            view = await close_task(self.store, self.tg, self.settings, task, status, now, by=user_id, skip_msg=skip)
             await self.tg.answer(query["id"], "Готово 👍" if status == DONE else "Удалено")
             if from_list:
                 await self.redraw_list(user_id, chat_id, message_id)
-            else:
-                await self.tg.edit(chat_id, message_id, closed_view(status)(task))
+            elif view:
+                await self.tg.edit(chat_id, message_id, view)
         elif action in ("snz", "tmr"):
             if action == "tmr":
                 until = same_time_tomorrow(now, self.tz)
@@ -237,7 +248,7 @@ class Bot:
         await self.tg.answer(query_id)
         updated = self.store.get(task.id)
         if updated:
-            text, buttons = views.planned(updated, self.tz, now)
+            text, buttons = views.planned(updated, self.tz, now, self.settings.allowed)
             await self.tg.edit(chat_id, message_id, text, buttons)
 
     async def on_login(self, query_id: str, user_id: int, confirmed: bool, code: str, message: dict) -> None:
@@ -253,5 +264,5 @@ class Bot:
             await self.tg.edit(chat_id, message_id, "Ссылка для входа устарела, нажми «Войти» в приложении ещё раз.")
 
     async def redraw_list(self, user_id: int, chat_id: int, message_id: int) -> None:
-        text, buttons = views.task_list(self.store.open_for(user_id), self.tz, self.now())
+        text, buttons = self.list_view(user_id)
         await self.tg.edit(chat_id, message_id, text, buttons)

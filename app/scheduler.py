@@ -5,11 +5,18 @@ come 30 minutes later, then 2 hours, then every 4 hours, but not in the quiet
 hours: one that falls there waits for the morning. The previous reminder
 message is deleted, so the chat holds one live reminder per task.
 
+A reminder goes to Telegram and, when the person turned it on in the web
+app, as a push notification to their browsers. Either is enough: if Telegram
+is down but a push went through, it counts as sent.
+
+Every morning (DIGEST_HOUR) each person gets the day's list in Telegram.
+
 Everything is in the database, so a restart loses nothing: whatever came due
 while the bot was down goes out on the first tick.
 """
 
 import asyncio
+import datetime
 import logging
 import time
 from collections.abc import Callable
@@ -17,21 +24,28 @@ from collections.abc import Callable
 from app import views
 from app.config import Settings
 from app.db import OPEN, Store, Task
+from app.push import Push
 from app.telegram import Telegram, TelegramError
-from app.times import after_quiet_hours
+from app.times import after_quiet_hours, at_hour
 
 log = logging.getLogger("reminders.scheduler")
 
 TICK_SECONDS = 15
 NAG_MINUTES = (30, 120, 240)  # after the 1st reminder, the 2nd, the 3rd and on
 RETRY_SECONDS = 600
+# Started late (a restart at noon): the digest still goes out within these hours.
+DIGEST_WINDOW_HOURS = 3
 
 
 class Scheduler:
-    def __init__(self, store: Store, tg: Telegram, settings: Settings, clock: Callable[[], float] = time.time):
+    def __init__(
+        self, store: Store, tg: Telegram, settings: Settings, push: Push | None = None,
+        clock: Callable[[], float] = time.time,
+    ):
         self.store = store
         self.tg = tg
         self.settings = settings
+        self.push = push
         self.clock = clock
 
     def next_nag(self, sent_at: int, nags_before: int) -> int:
@@ -54,19 +68,44 @@ class Scheduler:
             fresh = self.store.get(task.id)
             if fresh and fresh.status == OPEN and fresh.next_at is not None and fresh.next_at <= now:
                 await self.remind(fresh, now)
+        await self.digests(now)
 
     async def remind(self, task: Task, now: int) -> None:
         assert task.next_at is not None
-        text, buttons = views.reminder(task)
+        text, buttons = views.reminder(task, self.settings.allowed)
+        pushed = 0
+        if self.push:
+            pushed = await self.push.send(task.assignee_id, views.push_payload(task, self.settings.allowed))
+        msg_id = None
         try:
             msg_id = await self.tg.send(task.assignee_id, text, buttons)
         except TelegramError as e:
-            log.warning("Reminder %s not sent: %s", task.id, e)
-            self.store.retry_later(task.id, task.next_at, now + RETRY_SECONDS)
-            return
+            log.warning("Reminder %s not sent to Telegram: %s", task.id, e)
+            if not pushed:
+                self.store.retry_later(task.id, task.next_at, now + RETRY_SECONDS)
+                return
         if not self.store.sent(task.id, task.next_at, msg_id, self.next_nag(now, task.nags)):
             # Done or snoozed while it was being sent: the new message is stale.
-            await self.tg.edit(task.assignee_id, msg_id, text)
+            if msg_id:
+                await self.tg.edit(task.assignee_id, msg_id, text)
             return
-        if task.msg_id:
+        if msg_id and task.msg_id:
             await self.tg.delete(task.assignee_id, task.msg_id)
+
+    async def digests(self, now: int) -> None:
+        s = self.settings
+        if s.digest_hour < 0:
+            return
+        moment = datetime.datetime.fromtimestamp(now, s.tz)
+        if not s.digest_hour <= moment.hour < s.digest_hour + DIGEST_WINDOW_HOURS:
+            return
+        day, day_end = moment.date().isoformat(), at_hour(now, s.tz, 0, days=1)
+        for user_id in s.allowed:
+            if not self.store.mark_digest(user_id, day):
+                continue
+            text = views.digest(self.store.open_for(user_id), s.tz, now, day_end)
+            if text:
+                try:
+                    await self.tg.send(user_id, text)
+                except TelegramError as e:
+                    log.warning("Digest for %s not sent: %s", user_id, e)
