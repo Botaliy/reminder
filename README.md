@@ -93,12 +93,45 @@ uv run python -m app.main
 
 ```bash
 cd web && npm install && npm run build && cd ..
-uv run python scripts/dev_web.py   # печатает ссылку и cookie сессии
+uv run python scripts/dev_web.py   # печатает ссылку и cookie сессии (reminders_session)
 ```
 
 Для правки фронта с горячей перезагрузкой — `cd web && npm run dev` рядом с
 `scripts/dev_web.py` (Vite проксирует `/api` на него).
 
-На сервере: `./deploy.sh` (docker compose, лимит памяти 200 МБ; фронт
-собирается внутри образа). В nginx expense-tracker нужен блок, проксирующий
-на `reminders:8080` (как для tg-assistant), и `WEB_URL` в `.env`.
+## Деплой
+
+TLS для всех приложений на сервере терминирует nginx из `/root/expense-tracker`.
+Это приложение подключается к его docker-сети `expense-tracker_default` под
+именем `reminders` (порт 8080 наружу не открыт). Адрес —
+`todo.expense-tracker.site`.
+
+1. **DNS:** A-запись `todo.expense-tracker.site` → IP сервера
+   (проверить: `dig +short todo.expense-tracker.site`).
+2. **Бот:** в @BotFather `/newbot`, токен — в `BOT_TOKEN`.
+3. **Код и настройки:**
+   ```bash
+   git clone git@github.com:Botaliy/reminder.git /root/reminders && cd /root/reminders
+   cp .env.example .env   # BOT_TOKEN, ANTHROPIC_API_KEY, TIMEZONE,
+                          # WEB_URL=https://todo.expense-tracker.site/
+   ./deploy.sh
+   ```
+   `USERS` пока можно оставить пустым: пусть каждый напишет боту `/start`, их id
+   появятся в логе (`docker compose logs app | grep stranger`). Вписать
+   `USERS=id:Имя,id:Имя` и снова `./deploy.sh`.
+4. **Сертификат** (в `/root/expense-tracker`): в `nginx.conf.template` вставить
+   80-й блок из `deploy/nginx-reminders.conf`, затем
+   ```bash
+   docker compose restart nginx
+   docker compose run --rm --entrypoint certbot certbot certonly --webroot -w /var/www/certbot -d todo.expense-tracker.site
+   ```
+   Потом добавить 443-й блок и `docker compose restart nginx`.
+5. **Проверка:** `curl https://todo.expense-tracker.site/health` → `ok`; в боте
+   кнопка меню «Задачи» открывает приложение (кнопка ставится при старте, если
+   задан `WEB_URL`).
+
+Обновления — `./deploy.sh` (git pull, сборка образа вместе с фронтом,
+перезапуск). Лимит памяти 200 МБ, после старта ~105 МБ.
+
+Что хранить: `data/reminders.db` (задачи) и `data/vapid.pem` (ключ push —
+без него все подписки браузеров перестанут работать).

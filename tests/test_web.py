@@ -58,7 +58,7 @@ def test_needs_a_login(store, settings):
     async def scenario(client, ctx):
         assert (await client.get("/api/tasks")).status == 401
         assert (await client.get("/api/tasks", headers=tma(STRANGER))).status == 401
-        assert (await client.get("/api/tasks", headers={"Cookie": "session=nope"})).status == 401
+        assert (await client.get("/api/tasks", headers={"Cookie": "reminders_session=nope"})).status == 401
 
     run(store, settings, scenario)
 
@@ -95,8 +95,8 @@ def test_login_through_the_bot(store, settings):
 
         response = await client.get(f"/api/login/{start['code']}")
         assert (await response.json())["state"] == "ok"
-        assert response.cookies["session"]["httponly"]
-        assert response.cookies["session"]["samesite"] == "Lax"
+        assert response.cookies["reminders_session"]["httponly"]
+        assert response.cookies["reminders_session"]["samesite"] == "Lax"
         assert (await (await client.get("/api/me")).json())["name"] == "Я"
         # The code is spent.
         assert (await client.get(f"/api/login/{start['code']}")).status == 410

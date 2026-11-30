@@ -35,7 +35,8 @@ from app.telegram import Telegram
 
 log = logging.getLogger("reminders.web")
 
-COOKIE = "session"
+# Not "session": expense-tracker, on the same server, has one by that name.
+COOKIE = "reminders_session"
 MAX_INIT_DATA_AGE = 24 * 3600
 MAX_AHEAD_SECONDS = 5 * 365 * 24 * 3600
 MAX_SNOOZE_MINUTES = 24 * 60

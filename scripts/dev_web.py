@@ -71,7 +71,7 @@ async def main() -> None:
     await runner.setup()
     port = int(os.environ.get("PORT", "8790"))
     await web.TCPSite(runner, "127.0.0.1", port).start()
-    print(f"http://localhost:{port}/  — session cookie: {token}", flush=True)
+    print(f"http://localhost:{port}/  — cookie reminders_session={token}", flush=True)
     await asyncio.Event().wait()
 
 
