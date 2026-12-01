@@ -384,43 +384,27 @@ class Bot:
     # --- buttons ----------------------------------------------------------
 
     async def on_button(self, query: dict) -> None:
+        """Every inline button: first those that carry no task, then a task's own behind one common guard."""
         user_id = query.get("from", {}).get("id")
         message = query.get("message")
         action, _, rest = (query.get("data") or "").partition(":")
         task_id, _, arg = rest.partition(":")
-        if action in ("login", "nologin") and user_id in self.settings.allowed and message:
+        if user_id not in self.settings.allowed or not message:
+            await self.tg.answer(query["id"])
+            return
+        if action in ("login", "nologin"):
             await self.on_login(query["id"], user_id, action == "login", rest, message)
             return
-        if action == "cmd" and user_id in self.settings.allowed and message:
-            steps = self.plans.take(task_id, user_id, self.now())
-            await self.tg.answer(query["id"])
-            if arg != "yes":
-                await self.tg.edit(message["chat"]["id"], message["message_id"], "Отменено.")
-            elif steps is None:
-                await self.tg.edit(message["chat"]["id"], message["message_id"], "Этот план устарел — напиши ещё раз.")
-            else:
-                done = await apply_steps(self.store, self.tg, self.settings, user_id, steps, self.now())
-                await self.tg.edit(message["chat"]["id"], message["message_id"], done)
+        if action == "cmd":
+            await self.on_plan(query["id"], user_id, task_id, arg, message)
             return
-        if action == "st" and user_id in self.settings.allowed and message:
-            p = prefs_of(self.store, self.settings, user_id)
-            if arg == "digest":
-                self.store.set_user_settings(user_id, digest_hour=next_choice(DIGEST_CHOICES, p.digest_hour))
-            elif arg == "review":
-                self.store.set_user_settings(user_id, review_hour=next_choice(REVIEW_CHOICES, p.review_hour))
-            elif arg == "quiet":
-                start, end = next_choice(QUIET_CHOICES, (p.quiet_start, p.quiet_end))
-                self.store.set_user_settings(user_id, quiet_start=start, quiet_end=end)
-            elif arg == "channel":
-                self.store.set_user_settings(user_id, channel=next_choice(CHANNELS, p.channel))
-            await self.tg.answer(query["id"])
-            text, buttons = views.settings_view(prefs_of(self.store, self.settings, user_id))
-            await self.tg.edit(message["chat"]["id"], message["message_id"], text, buttons)
+        if action == "st":
+            await self.on_setting(query["id"], user_id, arg, message)
             return
-        if action == "rv" and user_id in self.settings.allowed and message:
+        if action == "rv":
             await self.on_review(query["id"], user_id, task_id, arg, message)
             return
-        if user_id not in self.settings.allowed or not message or not task_id.isdigit():
+        if not task_id.isdigit():
             await self.tg.answer(query["id"])
             return
         task = self.store.get(int(task_id))
@@ -431,70 +415,127 @@ class Bot:
         chat_id, message_id, now = message["chat"]["id"], message["message_id"], self.now()
         from_list = arg == "l"
         if action == "undo":
-            p = prefs_of(self.store, self.settings, task.assignee_id)
-            nag_at = after_quiet_hours(now + 1800, self.settings.tz, p.quiet_start, p.quiet_end)
-            if task.copy_of is not None:
-                # A done time of a repeating task: the task itself goes back to it.
-                original = self.store.undo_advance(task.id, now, nag_at)
-                if original is None:
-                    await self.tg.answer(query["id"], "Эту отметку уже не вернуть")
-                    await self.tg.edit(chat_id, message_id, views.done(task))
-                    return
-                await self.tg.answer(query["id"], "Вернул")
-                await self.edit_planned(chat_id, message_id, original, now)
-                return
-            if self.store.reopen(task.id, now, nag_at):
-                await self.tg.answer(query["id"], "Вернул")
-            else:
-                await self.tg.answer(query["id"])
-            await self.edit_planned(chat_id, message_id, task.id, now)
+            # The only action that works on a closed task.
+            await self.on_undo(query["id"], task, chat_id, message_id, now)
             return
         if task.status != OPEN:
-            await self.tg.answer(query["id"], "Эта задача уже закрыта")
-            if from_list:
-                await self.redraw_list(user_id, chat_id, message_id)
-            else:
-                await self.tg.edit(chat_id, message_id, views.done(task) if task.status == DONE else views.deleted(task))
+            await self.answer_closed(query["id"], user_id, task, from_list, chat_id, message_id)
             return
 
         if action in ("done", "del"):
-            status = DONE if action == "done" else CANCELLED
-            # Message ids are per chat: the live reminder is in the assignee's.
-            skip = message_id if user_id == task.assignee_id else None
-            closed = await close_task(self.store, self.tg, self.settings, task, status, now, by=user_id, skip_msg=skip)
-            await self.tg.answer(query["id"], "Готово 👍" if status == DONE else "Удалено")
-            if from_list:
-                await self.redraw_list(user_id, chat_id, message_id)
-            elif closed:
-                await self.tg.edit(chat_id, message_id, closed.view, views.undo_button(closed.undo_id))
+            await self.on_close(query["id"], user_id, task, action == "done", from_list, chat_id, message_id, now)
         elif action in ("snz", "tmr"):
-            skip = message_id if user_id == task.assignee_id else None
-            if action == "tmr":
-                until = await postpone_tomorrow(self.store, self.tg, self.settings, task, user_id, now, skip_msg=skip)
-            elif arg.isdigit() and 0 < int(arg) <= MAX_SNOOZE_MINUTES:
-                until = await snooze_task(self.store, self.tg, self.settings, task, int(arg), now, skip_msg=skip)
-            else:
-                await self.tg.answer(query["id"])
-                return
-            await self.tg.answer(query["id"], "Отложено")
-            moved = self.store.get(task.id) if action == "tmr" and not task.repeat else None
-            if moved:
-                await self.tg.edit(chat_id, message_id, views.moved(moved, self.tz, now))
-            else:
-                await self.tg.edit(chat_id, message_id, views.snoozed(task, until, self.tz, now))
+            await self.on_snooze(query["id"], user_id, task, action == "tmr", arg, chat_id, message_id, now)
         elif action == "edit":
             await self.tg.answer(query["id"])
             await self.ask_when(user_id, task, now)
         elif action == "sd":
-            self.store.set_someday(task.id, True)
-            if (w := self.waiting.get(user_id)) and w.task_id == task.id:
-                del self.waiting[user_id]
-            await self.tg.answer(query["id"], "💭")
-            await self.edit_planned(chat_id, message_id, task.id, now)
+            await self.on_someday(query["id"], user_id, task, chat_id, message_id, now)
         elif action == "at":
             await self.on_pick(query["id"], user_id, task, arg, chat_id, message_id, now)
         else:
             await self.tg.answer(query["id"])
+
+    async def on_plan(self, query_id: str, user_id: int, plan_id: str, arg: str, message: dict) -> None:
+        """"✅ Сделать" / "Отмена" under a plan the AI made from a command."""
+        chat_id, message_id = message["chat"]["id"], message["message_id"]
+        steps = self.plans.take(plan_id, user_id, self.now())
+        await self.tg.answer(query_id)
+        if arg != "yes":
+            await self.tg.edit(chat_id, message_id, "Отменено.")
+        elif steps is None:
+            await self.tg.edit(chat_id, message_id, "Этот план устарел — напиши ещё раз.")
+        else:
+            done = await apply_steps(self.store, self.tg, self.settings, user_id, steps, self.now())
+            await self.tg.edit(chat_id, message_id, done)
+
+    async def on_setting(self, query_id: str, user_id: int, what: str, message: dict) -> None:
+        """A settings row pressed: step it to the next choice and redraw the settings."""
+        p = prefs_of(self.store, self.settings, user_id)
+        if what == "digest":
+            self.store.set_user_settings(user_id, digest_hour=next_choice(DIGEST_CHOICES, p.digest_hour))
+        elif what == "review":
+            self.store.set_user_settings(user_id, review_hour=next_choice(REVIEW_CHOICES, p.review_hour))
+        elif what == "quiet":
+            start, end = next_choice(QUIET_CHOICES, (p.quiet_start, p.quiet_end))
+            self.store.set_user_settings(user_id, quiet_start=start, quiet_end=end)
+        elif what == "channel":
+            self.store.set_user_settings(user_id, channel=next_choice(CHANNELS, p.channel))
+        await self.tg.answer(query_id)
+        text, buttons = views.settings_view(prefs_of(self.store, self.settings, user_id))
+        await self.tg.edit(message["chat"]["id"], message["message_id"], text, buttons)
+
+    async def on_undo(self, query_id: str, task: Task, chat_id: int, message_id: int, now: int) -> None:
+        """"Вернуть" under a closed task: reopen it, or take back a done time of a repeating one."""
+        p = prefs_of(self.store, self.settings, task.assignee_id)
+        nag_at = after_quiet_hours(now + 1800, self.settings.tz, p.quiet_start, p.quiet_end)
+        if task.copy_of is not None:
+            # A done time of a repeating task: the task itself goes back to it.
+            original = self.store.undo_advance(task.id, now, nag_at)
+            if original is None:
+                await self.tg.answer(query_id, "Эту отметку уже не вернуть")
+                await self.tg.edit(chat_id, message_id, views.done(task))
+                return
+            await self.tg.answer(query_id, "Вернул")
+            await self.edit_planned(chat_id, message_id, original, now)
+            return
+        if self.store.reopen(task.id, now, nag_at):
+            await self.tg.answer(query_id, "Вернул")
+        else:
+            await self.tg.answer(query_id)
+        await self.edit_planned(chat_id, message_id, task.id, now)
+
+    async def answer_closed(
+        self, query_id: str, user_id: int, task: Task, from_list: bool, chat_id: int, message_id: int,
+    ) -> None:
+        """A button of a task closed elsewhere: say so and show what it is now."""
+        await self.tg.answer(query_id, "Эта задача уже закрыта")
+        if from_list:
+            await self.redraw_list(user_id, chat_id, message_id)
+        else:
+            await self.tg.edit(chat_id, message_id, views.done(task) if task.status == DONE else views.deleted(task))
+
+    async def on_close(
+        self, query_id: str, user_id: int, task: Task, done: bool, from_list: bool, chat_id: int, message_id: int, now: int,
+    ) -> None:
+        """"Готово" or "Удалить": close the task and offer to undo it."""
+        status = DONE if done else CANCELLED
+        # Message ids are per chat: the live reminder is in the assignee's.
+        skip = message_id if user_id == task.assignee_id else None
+        closed = await close_task(self.store, self.tg, self.settings, task, status, now, by=user_id, skip_msg=skip)
+        await self.tg.answer(query_id, "Готово 👍" if status == DONE else "Удалено")
+        if from_list:
+            await self.redraw_list(user_id, chat_id, message_id)
+        elif closed:
+            await self.tg.edit(chat_id, message_id, closed.view, views.undo_button(closed.undo_id))
+
+    async def on_snooze(
+        self, query_id: str, user_id: int, task: Task, tomorrow: bool, arg: str, chat_id: int, message_id: int, now: int,
+    ) -> None:
+        """"Отложить на N минут" or "Завтра"."""
+        skip = message_id if user_id == task.assignee_id else None
+        if tomorrow:
+            until = await postpone_tomorrow(self.store, self.tg, self.settings, task, user_id, now, skip_msg=skip)
+        elif arg.isdigit() and 0 < int(arg) <= MAX_SNOOZE_MINUTES:
+            until = await snooze_task(self.store, self.tg, self.settings, task, int(arg), now, skip_msg=skip)
+        else:
+            await self.tg.answer(query_id)
+            return
+        await self.tg.answer(query_id, "Отложено")
+        # "Завтра" moves a one-off task itself, so show where it went.
+        moved = self.store.get(task.id) if tomorrow and not task.repeat else None
+        if moved:
+            await self.tg.edit(chat_id, message_id, views.moved(moved, self.tz, now))
+        else:
+            await self.tg.edit(chat_id, message_id, views.snoozed(task, until, self.tz, now))
+
+    async def on_someday(self, query_id: str, user_id: int, task: Task, chat_id: int, message_id: int, now: int) -> None:
+        """"Когда-нибудь": no reminders, and no longer waiting for a time."""
+        self.store.set_someday(task.id, True)
+        if (w := self.waiting.get(user_id)) and w.task_id == task.id:
+            del self.waiting[user_id]
+        await self.tg.answer(query_id, "💭")
+        await self.edit_planned(chat_id, message_id, task.id, now)
 
     async def on_pick(
         self, query_id: str, user_id: int, task: Task, arg: str, chat_id: int, message_id: int, now: int,
