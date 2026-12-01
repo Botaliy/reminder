@@ -1,6 +1,7 @@
 import { useEffect } from "preact/hooks";
 import { Icon } from "./icons";
-import { commandAnswer, snoozing, showingCalendar, showingSettings, editing, logout, managingLists, me, myDay, now, offline, openTasks, query, search, type Tab, showTab, tab, toast } from "./state";
+import { commandAnswer, snoozing, showingCalendar, showingSettings, editing, logout, managingLists, me, myDay, now, offline, openTasks, query, refreshSoon, search, type Tab, showTab, tab, toast } from "./state";
+import { liveStream } from "./live";
 import { tgInitData } from "./telegram";
 import { Login } from "./components/Login";
 import { MyDay, Week, SearchResults, OpenList, DoneList, ListFilter } from "./components/views";
@@ -8,6 +9,7 @@ import { SettingsSheet, CalendarSheet, CommandSheet, ListsSheet, SnoozeSheet } f
 import { EditSheet } from "./components/EditSheet";
 import { AddBar } from "./components/AddBar";
 import { PushToggle } from "./components/PushToggle";
+import { TravelBanner } from "./components/TravelBanner";
 
 export function App() {
   if (me.value === undefined) return <div class="splash" />;
@@ -17,13 +19,22 @@ export function App() {
 
 function Main() {
   // Back from Telegram or another app: the bot may have changed things.
+  // While the page is in sight, the server also says when anything changes;
+  // the minute timer stays as the fallback. Logging out unmounts this: the stream closes.
   useEffect(() => {
-    const onVisible = () => document.visibilityState === "visible" && void showTab(tab.value, true);
+    const live = liveStream(refreshSoon);
+    if (document.visibilityState === "visible") live.open();
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return live.close();
+      live.open();
+      void showTab(tab.value, true);
+    };
     document.addEventListener("visibilitychange", onVisible);
     const timer = setInterval(() => document.visibilityState === "visible" && void showTab(tab.value, true), 60_000);
     return () => {
       document.removeEventListener("visibilitychange", onVisible);
       clearInterval(timer);
+      live.close();
     };
   }, []);
 
@@ -72,6 +83,7 @@ function Main() {
           Нет связи — показываю, что было в прошлый раз
         </div>
       )}
+      <TravelBanner />
       <label class="search">
         <Icon name="search" />
         <input

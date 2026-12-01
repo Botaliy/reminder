@@ -4,9 +4,9 @@ Only the people in USERS get answers; anyone else is ignored without a word
 (their id goes to the log, to add them if they're meant to be there). Every
 button checks that the task belongs to whoever pressed it.
 
-Updates are handled one at a time: with a few people that's plenty, and the
-"when?" state below never races itself. The AI has a short timeout, so a hung
-API can't hold up everyone's buttons for long.
+Each person's updates are handled one at a time, in order (the "when?" state
+below relies on that), and different people's at the same time: one person's
+slow AI request doesn't hold up someone else's button.
 
 A task is never lost to the AI: when it's down or today's budget is spent,
 the text is saved as it is and the bot asks "when?" with buttons.
@@ -26,6 +26,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo
 
 from app import views
 from app.actions import (
@@ -34,8 +35,9 @@ from app.actions import (
     apply_steps,
     assignee_id,
     close_task,
-    created,
+    created_all,
     list_id,
+    move_left_to_tomorrow,
     plan_for,
     postpone_tomorrow,
     read_message,
@@ -49,10 +51,13 @@ from app.parse import MAX_TEXT_CHARS, ParseError, Parser
 from app.prefs import (
     CHANNELS,
     DIGEST_CHOICES,
+    EVENING_CHOICES,
     QUIET_CHOICES,
     REVIEW_CHOICES,
     next_choice,
     prefs_of,
+    tz_of,
+    zone_name,
 )
 from app.telegram import Telegram, TelegramError
 from app.times import MORNING_HOUR, after_quiet_hours, at_hour, next_weekday_at
@@ -65,6 +70,15 @@ WHEN_WAIT_SECONDS = 600
 MAX_SNOOZE_MINUTES = 24 * 60
 # The bot's own messages about tasks, for replies to them: the last this many.
 REMEMBERED_MESSAGES = 1000
+# /errors shows the latest this many.
+ERRORS_SHOWN = 5
+
+
+def sender(update: dict) -> int | None:
+    """Who an update is from, if anyone."""
+    body = update.get("message") or update.get("callback_query") or {}
+    user_id = (body.get("from") or {}).get("id")
+    return user_id if isinstance(user_id, int) and not isinstance(user_id, bool) else None
 
 
 def same_task(a: str, b: str) -> bool:
@@ -101,30 +115,63 @@ class Bot:
         self.reviews: dict[int, list[int]] = {}
         # (chat, message id) of the bot's messages about a task -> its id.
         self.messages: OrderedDict[tuple[int, int], int] = OrderedDict()
+        # Each person's updates waiting their turn, and the worker going through them.
+        self.queues: dict[int, asyncio.Queue] = {}
+        self.workers: dict[int, asyncio.Task] = {}
 
-    @property
-    def tz(self):
-        return self.settings.tz
+    def tz(self, user_id: int) -> ZoneInfo:
+        """The person's own zone: what they're shown and how what they write is read."""
+        return tz_of(self.store, self.settings, user_id)
 
     def now(self) -> int:
         return int(self.clock())
 
     async def run(self) -> None:
         offset = 0
-        while True:
-            try:
-                updates = await self.tg.updates(offset)
-            except TelegramError as e:
-                log.warning("getUpdates failed: %s", e)
-                await asyncio.sleep(5)
-                continue
-            self.last_ok = self.now()
-            for update in updates:
-                offset = update["update_id"] + 1
+        try:
+            while True:
                 try:
-                    await self.handle(update)
-                except Exception:
-                    log.exception("Update %s failed", update["update_id"])
+                    updates = await self.tg.updates(offset)
+                except TelegramError as e:
+                    log.warning("getUpdates failed: %s", e)
+                    await asyncio.sleep(5)
+                    continue
+                self.last_ok = self.now()
+                for update in updates:
+                    offset = update["update_id"] + 1
+                    await self.dispatch(update)
+        finally:
+            for worker in self.workers.values():
+                worker.cancel()
+            self.queues.clear()
+            self.workers.clear()
+
+    async def dispatch(self, update: dict) -> None:
+        """Into the sender's queue (their worker starts on their first update);
+        one without a sender we may answer is handled right here."""
+        user_id = sender(update)
+        if user_id is None or user_id not in self.settings.allowed:
+            await self.handle_safely(update)
+            return
+        if user_id not in self.queues:
+            self.queues[user_id] = asyncio.Queue()
+            self.workers[user_id] = asyncio.create_task(self.work(self.queues[user_id]))
+        self.queues[user_id].put_nowait(update)
+
+    async def work(self, queue: asyncio.Queue) -> None:
+        while True:
+            update = await queue.get()
+            try:
+                await self.handle_safely(update)
+            finally:
+                queue.task_done()
+
+    async def handle_safely(self, update: dict) -> None:
+        """One broken update is logged, not the end of anyone's worker."""
+        try:
+            await self.handle(update)
+        except Exception:
+            log.exception("Update %s failed", update.get("update_id"))
 
     async def handle(self, update: dict) -> None:
         if "message" in update:
@@ -173,6 +220,11 @@ class Bot:
             elif command == "/settings":
                 text, buttons = views.settings_view(prefs_of(self.store, self.settings, user_id))
                 await self.tg.send(user_id, text, buttons)
+            elif command == "/tz":
+                await self.set_tz(user_id, arg.strip())
+            elif command == "/errors" and user_id == self.settings.admin:
+                rows = self.store.latest_errors(ERRORS_SHOWN)
+                await self.tg.send(user_id, views.errors_view(rows, self.tz(user_id), self.now()))
             elif command == "/calendar":
                 await self.send_calendar(user_id, new=arg.strip() == "new")
             elif command in ("/share", "/unshare"):
@@ -197,7 +249,7 @@ class Bot:
         if seconds > self.settings.voice_max_seconds:
             await self.tg.send(user_id, views.VOICE_TOO_LONG.format(seconds=self.settings.voice_max_seconds))
             return None
-        day = datetime.datetime.fromtimestamp(self.now(), self.tz).date().isoformat()
+        day = datetime.datetime.fromtimestamp(self.now(), self.tz(user_id)).date().isoformat()
         if self.store.voice_notes(user_id, day) >= self.settings.voice_daily_per_user:
             await self.tg.send(user_id, views.VOICE_LIMIT)
             return None
@@ -258,23 +310,28 @@ class Bot:
                 user_id, "Не понял, что напомнить. Например: <i>завтра в 10 позвонить в банк</i>.",
             )
             return
-        await self.create(user_id, result, now)
         # "купить молоко, в 6 позвонить маме": the others came in the same answer.
-        for more in result.others:
-            await self.create(user_id, more, now)
+        tasks = [self.add(user_id, r, now) for r in [result, *result.others]]
+        await created_all(self.tg, self.settings, tasks, now, self.store)
+        quick_ids = self.store.quick_list_ids()
+        # Items of a quick list without a time: no "when?", one answer for them all.
+        items: dict[int, list[Task]] = {}
+        for task in tasks:
+            if task.due_at is None and task.list_id in quick_ids:
+                items.setdefault(task.list_id, []).append(task)
+            elif task.due_at is None and not task.someday:
+                await self.ask_when(user_id, task, now)
+            else:
+                await self.send_planned(user_id, task.id, now)
+        for in_list, group in items.items():
+            await self.tg.send(user_id, views.quick_added(self.store.list_name(in_list) or "?", [t.text for t in group]))
 
-    async def create(self, user_id: int, result, now: int) -> None:
-        for_whom = assignee_id(self.settings, user_id, result.assignee)
-        task = self.store.add(
-            user_id, for_whom, result.text, result.due_at, now, result.repeat,
+    def add(self, user_id: int, result, now: int) -> Task:
+        return self.store.add(
+            user_id, assignee_id(self.settings, user_id, result.assignee), result.text, result.due_at, now, result.repeat,
             list_id(self.store, user_id, result.list_name, self.settings.allowed), result.someday, result.important,
             result.every, result.remind_before, result.repeat_mask,
         )
-        await created(self.tg, self.settings, task, now, self.store)
-        if task.due_at is None and not task.someday:
-            await self.ask_when(user_id, task, now)
-        else:
-            await self.send_planned(user_id, task.id, now)
 
     async def retime(self, user_id: int, task: Task, text: str, now: int, sure: bool) -> bool:
         """A new time for the task from a message. sure: it was a reply to the
@@ -328,20 +385,32 @@ class Bot:
 
     async def ask_when(self, user_id: int, task: Task, now: int) -> None:
         self.waiting[user_id] = Waiting(task.id, now + WHEN_WAIT_SECONDS)
-        text, buttons = views.ask_when(task, self.tz, now)
+        text, buttons = views.ask_when(task, self.tz(user_id), now)
         self.remember(user_id, await self.tg.send(user_id, text, buttons), task.id)
 
     async def send_planned(self, user_id: int, task_id: int, now: int) -> None:
         task = self.store.get(task_id)
         if task:
-            text, buttons = views.planned(task, self.tz, now, self.settings.allowed, self.store.list_name(task.list_id))
+            text, buttons = views.planned(task, self.tz(user_id), now, self.settings.allowed, self.store.list_name(task.list_id))
             self.remember(user_id, await self.tg.send(user_id, text, buttons), task.id)
 
     def list_view(self, user_id: int):
         return views.task_list(
-            self.store.open_for(user_id), self.store.open_asked_by(user_id), self.tz, self.now(), self.settings.allowed,
-            self.store.list_names(), self.store.open_shared(user_id),
+            self.store.open_for(user_id), self.store.open_asked_by(user_id), self.tz(user_id), self.now(),
+            self.settings.allowed, self.store.list_names(), self.store.open_shared(user_id), self.store.quick_list_ids(),
         )
+
+    async def set_tz(self, user_id: int, name: str) -> None:
+        """/tz shows the zone, /tz Asia/Tbilisi changes it (stored times stay: they're unix seconds)."""
+        if not name:
+            await self.tg.send(user_id, views.tz_view(self.tz(user_id), self.now()))
+            return
+        zone = zone_name(name)
+        if zone is None:
+            await self.tg.send(user_id, views.TZ_UNKNOWN)
+            return
+        self.store.set_user_settings(user_id, tz=zone)
+        await self.tg.send(user_id, views.tz_view(self.tz(user_id), self.now(), changed=True))
 
     async def send_calendar(self, user_id: int, new: bool) -> None:
         if not self.settings.web_url:
@@ -404,6 +473,9 @@ class Bot:
         if action == "rv":
             await self.on_review(query["id"], user_id, task_id, arg, message)
             return
+        if action == "ev":
+            await self.on_evening(query["id"], user_id, message)
+            return
         if not task_id.isdigit():
             await self.tg.answer(query["id"])
             return
@@ -456,6 +528,8 @@ class Bot:
             self.store.set_user_settings(user_id, digest_hour=next_choice(DIGEST_CHOICES, p.digest_hour))
         elif what == "review":
             self.store.set_user_settings(user_id, review_hour=next_choice(REVIEW_CHOICES, p.review_hour))
+        elif what == "evening":
+            self.store.set_user_settings(user_id, evening_hour=next_choice(EVENING_CHOICES, p.evening_hour))
         elif what == "quiet":
             start, end = next_choice(QUIET_CHOICES, (p.quiet_start, p.quiet_end))
             self.store.set_user_settings(user_id, quiet_start=start, quiet_end=end)
@@ -465,10 +539,16 @@ class Bot:
         text, buttons = views.settings_view(prefs_of(self.store, self.settings, user_id))
         await self.tg.edit(message["chat"]["id"], message["message_id"], text, buttons)
 
+    async def on_evening(self, query_id: str, user_id: int, message: dict) -> None:
+        """"➡️ Всё на завтра" under the evening wrap-up."""
+        moved = await move_left_to_tomorrow(self.store, self.tg, self.settings, user_id, self.now())
+        await self.tg.answer(query_id)
+        await self.tg.edit(message["chat"]["id"], message["message_id"], views.moved_to_tomorrow(moved))
+
     async def on_undo(self, query_id: str, task: Task, chat_id: int, message_id: int, now: int) -> None:
         """"Вернуть" under a closed task: reopen it, or take back a done time of a repeating one."""
         p = prefs_of(self.store, self.settings, task.assignee_id)
-        nag_at = after_quiet_hours(now + 1800, self.settings.tz, p.quiet_start, p.quiet_end)
+        nag_at = after_quiet_hours(now + 1800, p.tz, p.quiet_start, p.quiet_end)
         if task.copy_of is not None:
             # A done time of a repeating task: the task itself goes back to it.
             original = self.store.undo_advance(task.id, now, nag_at)
@@ -525,9 +605,9 @@ class Bot:
         # "Завтра" moves a one-off task itself, so show where it went.
         moved = self.store.get(task.id) if tomorrow and not task.repeat else None
         if moved:
-            await self.tg.edit(chat_id, message_id, views.moved(moved, self.tz, now))
+            await self.tg.edit(chat_id, message_id, views.moved(moved, self.tz(user_id), now))
         else:
-            await self.tg.edit(chat_id, message_id, views.snoozed(task, until, self.tz, now))
+            await self.tg.edit(chat_id, message_id, views.snoozed(task, until, self.tz(user_id), now))
 
     async def on_someday(self, query_id: str, user_id: int, task: Task, chat_id: int, message_id: int, now: int) -> None:
         """"Когда-нибудь": no reminders, and no longer waiting for a time."""
@@ -548,7 +628,7 @@ class Bot:
         if due_at is not None and due_at < now:
             # "Через час" pressed hours after the question: ask again.
             await self.tg.answer(query_id, "Это время уже прошло, выбери снова")
-            text, buttons = views.ask_when(task, self.tz, now)
+            text, buttons = views.ask_when(task, self.tz(user_id), now)
             await self.tg.edit(chat_id, message_id, text, buttons)
             return
         self.store.set_due(task.id, due_at, now)
@@ -561,9 +641,10 @@ class Bot:
         await self.edit_planned(chat_id, message_id, task.id, now)
 
     async def edit_planned(self, chat_id: int, message_id: int, task_id: int, now: int) -> None:
+        """chat_id is a private chat: the person's own id, and so their zone."""
         task = self.store.get(task_id)
         if task:
-            text, buttons = views.planned(task, self.tz, now, self.settings.allowed, self.store.list_name(task.list_id))
+            text, buttons = views.planned(task, self.tz(chat_id), now, self.settings.allowed, self.store.list_name(task.list_id))
             await self.tg.edit(chat_id, message_id, text, buttons)
 
     # --- the weekly review ------------------------------------------------
@@ -589,7 +670,8 @@ class Bot:
         while queue:
             task = self.store.get(queue[0])
             if task and task.status == OPEN and task.assignee_id == user_id:
-                text, buttons = views.review_card(task, len(queue), self.tz, self.now(), self.store.list_name(task.list_id))
+                tz = self.tz(user_id)
+                text, buttons = views.review_card(task, len(queue), tz, self.now(), self.store.list_name(task.list_id))
                 await self.tg.edit(chat_id, message_id, text, buttons)
                 return
             queue.pop(0)
@@ -615,7 +697,8 @@ class Bot:
             await self.start_review(user_id, chat_id, message_id)
             return
         if what in ("tmr", "mon"):
-            due = at_hour(now, self.tz, MORNING_HOUR, days=1) if what == "tmr" else next_weekday_at(now, self.tz, 0, MORNING_HOUR)
+            tz = self.tz(user_id)
+            due = at_hour(now, tz, MORNING_HOUR, days=1) if what == "tmr" else next_weekday_at(now, tz, 0, MORNING_HOUR)
             self.store.set_due(task.id, due, now)
             await retimed(self.store, self.tg, self.settings, task, user_id, now)
         elif what == "sd":

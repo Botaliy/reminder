@@ -10,6 +10,7 @@
 
   --alert: #d7373d;
   --warm: #d98e00;
+  --success: #1f9d55;
   --toast: #25262c;
   --shadow-card: 0 1px 2px rgba(20, 22, 30, 0.05), 0 2px 10px rgba(20, 22, 30, 0.04);
   --shadow-float: 0 10px 30px rgba(20, 22, 30, 0.14), 0 1px 3px rgba(20, 22, 30, 0.08);
@@ -41,6 +42,7 @@
     --accent: #5f87f8;
     --alert: #ff6b70;
     --warm: #f2b33d;
+    --success: #4cc77f;
     --toast: #33353d;
     --shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.04);
     --shadow-float: 0 10px 30px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.06);
@@ -52,6 +54,7 @@
 :root[data-theme="dark"] {
   --alert: #ff6b70;
   --warm: #f2b33d;
+  --success: #4cc77f;
   --toast: #33353d;
   --shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.04);
   --shadow-float: 0 10px 30px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.06);
@@ -238,6 +241,30 @@ h1 {
   margin-bottom: 12px;
 }
 
+/* A calm question under the header: the offline strip's shape, not its red. */
+.notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  background: var(--accent-soft);
+  padding: 10px 12px;
+  border-radius: var(--radius-s);
+  font-size: 14px;
+  margin-bottom: 12px;
+}
+.notice > .icon {
+  color: var(--accent);
+}
+.notice-text {
+  flex: 1 1 200px;
+}
+.notice-actions {
+  display: flex;
+  gap: 16px;
+  margin-left: auto;
+}
+
 .search {
   display: flex;
   align-items: center;
@@ -367,6 +394,10 @@ h1 {
   height: 16px;
   margin-left: -2px;
 }
+/* A «перечень» that's also shared: two icons, close together. */
+.chip .icon + .icon {
+  margin-left: -4px;
+}
 .chip.small {
   font-size: 14px;
   padding: 0 12px;
@@ -447,6 +478,12 @@ main {
   letter-spacing: -0.01em;
   margin: 0 4px 8px;
 }
+.block-title .icon {
+  align-self: center;
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+}
 .block-title.alert {
   color: var(--alert);
 }
@@ -484,8 +521,10 @@ main {
 }
 /* A grid row, so the task can fold to nothing when it's done. */
 .task {
+  position: relative;
   display: grid;
   grid-template-rows: 1fr;
+  overflow: hidden;
   animation: row-in 0.26s var(--ease) both;
 }
 .task-in {
@@ -497,12 +536,71 @@ main {
   padding: 0 14px;
   transition: background-color 0.15s;
 }
-/* The line between rows starts where the text does. */
-.task + .task .task-in {
-  background-image: linear-gradient(var(--line), var(--line));
-  background-size: 100% 1px;
-  background-position: 50px 0;
-  background-repeat: no-repeat;
+/* Vertical scrolling stays the browser's; a sideways drag is a swipe. */
+.task:not(.done) .task-in {
+  touch-action: pan-y;
+}
+/* The line between rows starts where the text does; on the row, not its
+   content, so it stays put while the content is swiped. */
+.task + .task::before {
+  content: "";
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  left: 50px;
+  right: 0;
+  height: 1px;
+  background: var(--line);
+  pointer-events: none;
+}
+/* Swiping: the content covers the strip behind it. */
+.task.swiping .task-in {
+  position: relative;
+  z-index: 1;
+  background-color: var(--card);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.swipe {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 18px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  transition: background-color 0.15s;
+}
+.swipe .icon {
+  width: 20px;
+  height: 20px;
+  transition: transform 0.2s var(--spring);
+}
+.swipe.right {
+  justify-content: flex-start;
+  background: color-mix(in srgb, var(--success) 14%, var(--card));
+}
+.swipe.right .icon {
+  color: var(--success);
+}
+.swipe.left {
+  justify-content: flex-end;
+  background: color-mix(in srgb, var(--warm) 14%, var(--card));
+}
+.swipe.left .icon {
+  color: var(--warm);
+}
+/* Past the point where letting go acts. */
+.swipe.right.armed {
+  background: color-mix(in srgb, var(--success) 32%, var(--card));
+}
+.swipe.left.armed {
+  background: color-mix(in srgb, var(--warm) 32%, var(--card));
+}
+.swipe.armed .icon {
+  transform: scale(1.2);
 }
 @media (hover: hover) {
   .task:not(.done) .task-in:hover {
@@ -539,6 +637,13 @@ main {
   padding: 13px 0;
   min-width: 0;
   border-radius: 6px;
+}
+/* An item of a «перечень»: just the thing, a shorter row. */
+.task.compact .body {
+  padding: 9px 0;
+}
+.task.compact .check {
+  margin-top: 8px;
 }
 .task .text {
   overflow-wrap: anywhere;
@@ -653,6 +758,34 @@ main {
 }
 .task.done .link {
   align-self: center;
+}
+
+/* «Мой день»: how much of today is done. */
+.tally {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0 4px 10px;
+  font-size: 13px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.tally-text {
+  flex: none;
+}
+.tally-bar {
+  flex: 1;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--fill-strong);
+  overflow: hidden;
+}
+.tally-bar span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--success);
+  transition: width 0.4s var(--ease);
 }
 
 .empty {
@@ -1145,9 +1278,14 @@ main {
   height: 18px;
 }
 .lists .chips {
-  flex: none;
+  flex: 0 1 auto;
   justify-content: flex-end;
   align-items: center;
+}
+.tz {
+  margin: 0;
+  font-weight: 550;
+  overflow-wrap: anywhere;
 }
 .lists .chip:not(.on) {
   background: var(--card);

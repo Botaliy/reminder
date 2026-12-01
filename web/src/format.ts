@@ -103,3 +103,44 @@ export function beforeLabel(minutes: number): string {
 export function untilLabel(ts: number, now: number): string {
   return dayDiff(ts, now) === 0 ? clock(ts) : showDue(ts, now);
 }
+
+/** "молоко, хлеб\nсыр" → items for a «перечень»: one per comma or line, at most max;
+ * rest: what's beyond max, to give back to the field. */
+export function splitItems(text: string, max = 30): { items: string[]; rest: string } {
+  const all = text
+    .split(/[,\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return { items: all.slice(0, max), rest: all.slice(max).join(", ") };
+}
+
+/** The device's own zone, e.g. "Europe/Berlin"; "" if the browser won't say. */
+export function deviceTz(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/** "America/New_York" → "America/New York". */
+export function tzLabel(tz: string): string {
+  return tz.replace(/_/g, " ");
+}
+
+/** Whether the clocks of two zones show the same time right now: "Europe/Kiev"
+ * and "Europe/Kyiv" are one zone under two names, Berlin and Paris two zones
+ * with one time — neither is worth asking about. */
+export function sameClock(a: string, b: string, at = new Date()): boolean {
+  try {
+    const wall = (timeZone: string) => new Intl.DateTimeFormat("en-GB", { timeZone, dateStyle: "short", timeStyle: "short" }).format(at);
+    return wall(a) === wall(b);
+  } catch {
+    return a === b;
+  }
+}
+
+/** Ask to switch the saved zone: the device's clock shows another time, and that zone wasn't turned down before. */
+export function shouldAskTz(saved: string | undefined, device: string, declined: string | null): boolean {
+  return Boolean(saved && device && saved !== device && declined !== device && !sameClock(saved, device));
+}

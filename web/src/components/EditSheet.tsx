@@ -206,6 +206,11 @@ export function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
             <span class="muted small">— {repeatLabel(repeat, every)}</span>
           </div>
         )}
+        {task.repeat && (task.done_30d ?? 0) > 0 && (
+          <p class="muted small">
+            Серия: {task.streak ?? 0} подряд · за 30 дней: {task.done_30d}
+          </p>
+        )}
       </Group>
       <Group icon="list" label="Список">
         <div class="chips">

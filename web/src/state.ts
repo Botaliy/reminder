@@ -1,5 +1,5 @@
 import { computed, signal } from "@preact/signals";
-import { api, ApiError, type ChecklistItem, type List, type Me, type Repeat, type Task } from "./api";
+import { api, ApiError, type ChecklistItem, type List, type Me, type Prefs, type Repeat, type Task } from "./api";
 import { atHour, dayKey, showDue, untilLabel } from "./format";
 import { haptic } from "./telegram";
 
@@ -26,6 +26,20 @@ export const now = signal(nowSeconds());
 /** Show one list only; null: all. */
 export const listFilter = signal<number | null>(null);
 export const toast = signal<{ text: string; undo?: () => void } | null>(null);
+/** My tasks done today, for "Сделано N из M" in «Мой день»: the server's count, kept up as I tick. */
+export const doneToday = signal(0);
+/** My settings; null until loaded (once after login, for the time zone check). */
+export const prefs = signal<Prefs | null>(null);
+
+/** Ids of my «перечни»: lists of things to tick, with no times. */
+export const quickIds = computed(() => new Set((me.value?.lists ?? []).filter((l) => l.quick).map((l) => l.id)));
+export const isQuick = (task: Task) => task.list_id !== null && quickIds.value.has(task.list_id);
+
+/** The «перечень» picked in the list filter under «Все»: its own view and composer. */
+export const quickList = computed(() => {
+  if (tab.value !== "open" || query.value.trim() || listFilter.value === null) return null;
+  return (me.value?.lists ?? []).find((l) => l.id === listFilter.value && l.quick) ?? null;
+});
 
 setInterval(() => (now.value = nowSeconds()), 20_000);
 
@@ -75,6 +89,8 @@ export const week = computed(() => {
   });
 });
 
+export type TaskGroup = { key: string; title: string; tone?: "alert"; quick?: boolean; tasks: Task[] };
+
 export const groups = computed(() => {
   const t = now.value;
   const day = (ts: number) => {
@@ -83,7 +99,7 @@ export const groups = computed(() => {
   };
   const today = day(t);
   const myId = me.value?.id;
-  const result: { title: string; tone?: "alert"; tasks: Task[] }[] = [
+  const result: Omit<TaskGroup, "key">[] = [
     { title: "Напоминаю", tone: "alert", tasks: [] },
     { title: "Сегодня", tasks: [] },
     { title: "Завтра", tasks: [] },
@@ -93,10 +109,15 @@ export const groups = computed(() => {
     { title: "Попросил других", tasks: [] },
     { title: "В общих списках", tasks: [] },
   ];
+  // Each «перечень» at the end, with everyone's items in it: the shopping list stays one list.
+  const quick = new Map<number, TaskGroup>();
+  for (const l of me.value?.lists ?? []) if (l.quick) quick.set(l.id, { key: `list-${l.id}`, title: l.name, quick: true, tasks: [] });
   const only = listFilter.value;
   for (const task of openTasks.value) {
     if (only !== null && task.list_id !== only) continue;
-    if (task.assignee_id !== myId && task.owner_id === myId) result[6].tasks.push(task);
+    const inQuick = task.due_at === null && task.list_id !== null ? quick.get(task.list_id) : undefined;
+    if (inQuick) inQuick.tasks.push(task);
+    else if (task.assignee_id !== myId && task.owner_id === myId) result[6].tasks.push(task);
     else if (task.assignee_id !== myId && task.owner_id !== myId) result[7].tasks.push(task);
     else if (task.due_at === null) result[task.someday ? 5 : 4].tasks.push(task);
     else if (task.due_at <= t) result[0].tasks.push(task);
@@ -105,8 +126,50 @@ export const groups = computed(() => {
     else result[3].tasks.push(task);
   }
   for (const g of result) g.tasks.sort(byStar);
-  return result.filter((g) => g.tasks.length > 0);
+  // Items in the order they were added, like a list on paper.
+  for (const g of quick.values()) g.tasks.sort((a, b) => a.id - b.id);
+  return [...result.map((g) => ({ ...g, key: g.title })), ...quick.values()].filter((g) => g.tasks.length > 0);
 });
+
+// Changes made here, so a refresh that raced one doesn't show the tasks from
+// before it (a ticked task flashing back): bumped when each one ends.
+let localEdits = 0;
+let editsInFlight = 0;
+
+/** A change through the API, counted for the race above. */
+async function change<T>(method: "POST" | "PATCH", path: string, body?: unknown): Promise<T> {
+  editsInFlight += 1;
+  try {
+    return await api<T>(method, path, body);
+  } finally {
+    editsInFlight -= 1;
+    localEdits += 1;
+  }
+}
+
+let soonTimer: number | undefined;
+let refreshing: Promise<void> | null = null;
+let refreshAgain = false;
+
+/** Something changed on the server: one quiet refetch for a burst, never two at once. */
+export function refreshSoon(): void {
+  clearTimeout(soonTimer);
+  soonTimer = window.setTimeout(runRefresh, 300);
+}
+
+async function runRefresh(): Promise<void> {
+  if (refreshing) {
+    refreshAgain = true;
+    return;
+  }
+  refreshing = refresh(true);
+  await refreshing;
+  refreshing = null;
+  if (refreshAgain) {
+    refreshAgain = false;
+    refreshSoon();
+  }
+}
 
 let toastTimer: number | undefined;
 
@@ -138,6 +201,7 @@ export async function start(): Promise<void> {
   try {
     me.value = await api<Me>("GET", "me");
     localStorage.setItem(ME_KEY, JSON.stringify(me.value));
+    void loadPrefs();
     await refresh();
   } catch (error) {
     if (error instanceof ApiError && error.status === 401) me.value = null;
@@ -158,8 +222,18 @@ export async function refresh(quiet = false): Promise<void> {
     return;
   }
   try {
-    const open = await api<{ tasks: Task[] }>("GET", "tasks");
+    const seen = localEdits;
+    const open = await api<{ tasks: Task[]; done_today?: number }>("GET", "tasks");
+    if (localEdits !== seen || editsInFlight > 0) {
+      // Read before a change made here landed: take the next one instead. While
+      // one is still on its way (the AI reading a phrase takes seconds), don't
+      // spin: the server says "changed" when it lands, and the timer is behind that.
+      offline.value = false;
+      if (editsInFlight === 0) refreshSoon();
+      return;
+    }
     setOpen(open.tasks);
+    doneToday.value = open.done_today ?? 0;
     if (tab.value === "done") {
       const { tasks, more } = await api<{ tasks: Task[]; more: boolean }>("GET", "tasks?status=done");
       // Pages loaded with "Показать ещё" stay through a background refresh.
@@ -180,12 +254,13 @@ export async function refresh(quiet = false): Promise<void> {
 /** Free text, read by the AI on the server. True if it became a task. */
 export async function addTask(text: string): Promise<boolean> {
   try {
-    const response = await api<{
+    const response = await change<{
       task?: Task;
       more?: Task[];
       note?: string;
       command?: { answer: string; token: string | null };
     }>("POST", "tasks", { text });
+    const ask = (t: Task) => t.due_at === null && !t.someday && !isQuick(t);
     if (response.command) {
       // "перенеси всё рабочее на понедельник": an answer, maybe a plan to confirm.
       commandAnswer.value = response.command;
@@ -198,7 +273,7 @@ export async function addTask(text: string): Promise<boolean> {
       // "молоко, в 6 позвонить маме": several at once.
       haptic("success");
       showToast(`Добавлено задач: ${1 + more.length}`);
-      if (task.due_at === null && !task.someday) editing.value = { task, askWhen: true };
+      if (ask(task)) editing.value = { task, askWhen: true };
       return true;
     }
     haptic("success");
@@ -208,8 +283,9 @@ export async function addTask(text: string): Promise<boolean> {
     if (note) showToast(note);
     else if (task.due_at !== null) showToast(`⏰ ${showDue(task.due_at, nowSeconds())}${whom}${where}`);
     else if (task.someday) showToast(`💭 Когда-нибудь${where}`);
-    // No time and not "когда-нибудь": ask when.
-    if (task.due_at === null && !task.someday) editing.value = { task, askWhen: true };
+    else if (isQuick(task)) showToast(`Добавлено${where}`);
+    // No time, not "когда-нибудь", not an item of a «перечень»: ask when.
+    if (ask(task)) editing.value = { task, askWhen: true };
     return true;
   } catch (error) {
     failed(error);
@@ -261,7 +337,7 @@ export const commandAnswer = signal<{ answer: string; token: string | null } | n
 export async function runPlan(token: string): Promise<void> {
   commandAnswer.value = null;
   try {
-    const { answer } = await api<{ answer: string }>("POST", `commands/${token}`);
+    const { answer } = await change<{ answer: string }>("POST", `commands/${token}`);
     showToast(answer);
     await refresh(true);
   } catch (error) {
@@ -272,19 +348,64 @@ export async function runPlan(token: string): Promise<void> {
 export async function shareList(list: List, userId: number, on: boolean): Promise<void> {
   try {
     const { lists } = await api<{ lists: List[] }>("POST", `lists/${list.id}/share`, { user_id: userId, on });
-    if (me.value) me.value = { ...me.value, lists };
-    localStorage.setItem(ME_KEY, JSON.stringify(me.value));
+    setLists(lists);
     await refresh(true);
   } catch (error) {
     failed(error);
   }
 }
 
+/** Items for a «перечень», as typed: no AI, no times. True if they're saved. */
+export async function addItems(list: List, texts: string[]): Promise<boolean> {
+  try {
+    const { tasks } = await change<{ tasks: Task[] }>("POST", `lists/${list.id}/items`, { texts });
+    setOpen([...openTasks.value, ...tasks]);
+    haptic("success");
+    showToast(`Добавлено: ${tasks.length}`);
+    return true;
+  } catch (error) {
+    failed(error);
+    return false;
+  }
+}
+
+function setLists(lists: List[]): void {
+  if (me.value) me.value = { ...me.value, lists };
+  localStorage.setItem(ME_KEY, JSON.stringify(me.value));
+}
+
+export async function setListQuick(list: List, on: boolean): Promise<void> {
+  try {
+    const { lists } = await api<{ lists: List[] }>("POST", `lists/${list.id}/quick`, { on });
+    setLists(lists);
+  } catch (error) {
+    failed(error);
+  }
+}
+
+export async function loadPrefs(): Promise<void> {
+  try {
+    prefs.value = await api<Prefs>("GET", "settings");
+  } catch {
+    // Quietly: the settings sheet says so when it's opened.
+  }
+}
+
+/** True if saved. */
+export async function savePrefs(changes: Partial<Prefs>): Promise<boolean> {
+  try {
+    prefs.value = await api<Prefs>("PATCH", "settings", changes);
+    return true;
+  } catch (error) {
+    failed(error);
+    return false;
+  }
+}
+
 export async function addList(name: string): Promise<List | null> {
   try {
     const { list, lists } = await api<{ list: List; lists: List[] }>("POST", "lists", { name });
-    if (me.value) me.value = { ...me.value, lists };
-    localStorage.setItem(ME_KEY, JSON.stringify(me.value));
+    setLists(lists);
     return list;
   } catch (error) {
     failed(error);
@@ -299,7 +420,7 @@ function replaceTask(saved: Task): void {
 
 export async function saveTask(task: Task, changes: Changes): Promise<boolean> {
   try {
-    const { task: saved } = await api<{ task: Task }>("PATCH", `tasks/${task.id}`, changes);
+    const { task: saved } = await change<{ task: Task }>("PATCH", `tasks/${task.id}`, changes);
     replaceTask(saved);
     return true;
   } catch (error) {
@@ -312,10 +433,14 @@ export async function closeTask(task: Task, how: "done" | "delete"): Promise<voi
   // Gone from the list at once; back if the server says no.
   setOpen(openTasks.value.filter((t) => t.id !== task.id));
   try {
-    const { task: after, undo_id } = await api<{ task: Task; undo_id?: number }>("POST", `tasks/${task.id}/${how}`);
+    const { task: after, undo_id } = await change<{ task: Task; undo_id?: number }>("POST", `tasks/${task.id}/${how}`);
     haptic("success");
+    const counted = how === "done" && task.assignee_id === me.value?.id;
+    if (counted) doneToday.value += 1;
     // undo_id: for a repeating task, the done copy; reopening it puts the task back at this time.
-    const undo = () => reopenTask(task, undo_id ?? task.id);
+    const undo = async () => {
+      if ((await reopenTask(task, undo_id ?? task.id)) && counted) doneToday.value = Math.max(0, doneToday.value - 1);
+    };
     if (after.status === "open") {
       // A repeating task: done this time, back with its next time.
       setOpen([...openTasks.value, after]);
@@ -329,22 +454,24 @@ export async function closeTask(task: Task, how: "done" | "delete"): Promise<voi
   }
 }
 
-/** undoId: what to reopen — the task itself, or the done copy of a repeating one. */
-export async function reopenTask(task: Task, undoId = task.id): Promise<void> {
+/** undoId: what to reopen — the task itself, or the done copy of a repeating one. True if it's open again. */
+export async function reopenTask(task: Task, undoId = task.id): Promise<boolean> {
   toast.value = null;
   try {
-    const { task: reopened } = await api<{ task: Task }>("POST", `tasks/${undoId}/reopen`);
+    const { task: reopened } = await change<{ task: Task }>("POST", `tasks/${undoId}/reopen`);
     setOpen([...openTasks.value.filter((t) => t.id !== task.id && t.id !== reopened.id), reopened]);
     doneTasks.value = doneTasks.value.filter((t) => t.id !== undoId);
+    return true;
   } catch (error) {
     failed(error);
+    return false;
   }
 }
 
 export async function snoozeTask(task: Task, how: { minutes: number } | { tomorrow: true }): Promise<void> {
   snoozing.value = null;
   try {
-    const { task: saved } = await api<{ task: Task }>("POST", `tasks/${task.id}/snooze`, how);
+    const { task: saved } = await change<{ task: Task }>("POST", `tasks/${task.id}/snooze`, how);
     replaceTask(saved);
     haptic("success");
     const until = saved.next_at ?? saved.due_at;
@@ -377,6 +504,8 @@ export async function logout(): Promise<void> {
     localStorage.removeItem(SNAPSHOT_KEY);
     localStorage.removeItem(ME_KEY);
     openTasks.value = [];
+    doneToday.value = 0;
+    prefs.value = null;
     me.value = null;
   }
 }

@@ -9,7 +9,10 @@ export type TgWebApp = {
   ready(): void;
   expand(): void;
   onEvent(event: string, callback: () => void): void;
-  HapticFeedback?: { notificationOccurred(type: "success" | "warning" | "error"): void };
+  HapticFeedback?: {
+    notificationOccurred(type: "success" | "warning" | "error"): void;
+    impactOccurred(style: "light" | "medium" | "heavy" | "rigid" | "soft"): void;
+  };
   BackButton?: { show(): void; hide(): void; onClick(cb: () => void): void; offClick(cb: () => void): void };
   setHeaderColor?(color: string): void;
 };
@@ -50,6 +53,9 @@ export function initDataStale(): boolean {
   return authDate > 0 && Date.now() / 1000 - authDate > 24 * 3600;
 }
 
-export function haptic(type: "success" | "warning" | "error"): void {
-  window.Telegram?.WebApp?.HapticFeedback?.notificationOccurred(type);
+/** "light": a small tick, e.g. a swipe passing the point where letting go acts. */
+export function haptic(type: "success" | "warning" | "error" | "light"): void {
+  const feedback = window.Telegram?.WebApp?.HapticFeedback;
+  if (type === "light") feedback?.impactOccurred("light");
+  else feedback?.notificationOccurred(type);
 }

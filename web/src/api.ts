@@ -33,11 +33,16 @@ export type Task = {
   repeat_days: number[];
   /** When the next reminder goes out (after a snooze, later than due_at). */
   next_at: number | null;
+  /** A repeating task: its latest times done in a row; 0 otherwise (and in old cached copies). */
+  streak: number;
+  /** A repeating task: times done in the last 30 days. */
+  done_30d: number;
 };
 
 export type ChecklistItem = { text: string; done: boolean };
 
-export type List = { id: number; name: string; owner_id: number; members: number[] };
+/** quick: a «перечень» — things to tick, no times or reminders (the shopping list). */
+export type List = { id: number; name: string; owner_id: number; members: number[]; quick: boolean };
 
 export type Repeat = "daily" | "weekdays" | "weekly" | "monthly" | "yearly";
 
@@ -69,7 +74,17 @@ export function repeatLabel(repeat: Repeat, every = 1, days: number[] = []): str
 }
 
 export type Channel = "both" | "telegram" | "push";
-export type Prefs = { quiet_start: number; quiet_end: number; digest_hour: number; review_hour: number; channel: Channel };
+export type Prefs = {
+  quiet_start: number;
+  quiet_end: number;
+  digest_hour: number;
+  review_hour: number;
+  channel: Channel;
+  /** The evening summary's hour; -1: off. */
+  evening_hour: number;
+  /** IANA name: the zone the server reads times in. */
+  tz: string;
+};
 
 export type Me = {
   id: number;
@@ -90,11 +105,15 @@ export class ApiError extends Error {
   }
 }
 
+/** Inside Telegram there's no cookie: every request carries the signed initData. */
+export function authHeaders(): Record<string, string> {
+  const initData = tgInitData();
+  return initData ? { Authorization: `tma ${initData}` } : {};
+}
+
 /** A call to our server: "tasks" goes to ./api/tasks, next to the page. */
 export async function api<T>(method: "GET" | "POST" | "PATCH", path: string, body?: unknown): Promise<T> {
-  const headers: Record<string, string> = {};
-  const initData = tgInitData();
-  if (initData) headers.Authorization = `tma ${initData}`;
+  const headers = authHeaders();
   // The server takes changes only as JSON (that's its CSRF guard), even empty ones.
   if (method !== "GET") headers["Content-Type"] = "application/json";
 

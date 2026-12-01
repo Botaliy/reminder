@@ -1,7 +1,7 @@
 // Runs in Europe/Berlin (npm test sets TZ): local times below are Berlin's.
 import { describe, expect, it } from "vitest";
 import { repeatLabel } from "./api";
-import { beforeLabel, dayKey, doneDayTitle, fromInput, quickPicks, showDue, toInput, untilLabel, weekdayIndex } from "./format";
+import { beforeLabel, dayKey, doneDayTitle, fromInput, quickPicks, shouldAskTz, showDue, splitItems, toInput, tzLabel, untilLabel, weekdayIndex } from "./format";
 
 const at = (local: string) => new Date(local).getTime() / 1000;
 const NOW = at("2026-11-30T14:00"); // a Monday
@@ -77,5 +77,36 @@ describe("reminders ahead and snoozes", () => {
   it("untilLabel is the time today, the day otherwise", () => {
     expect(untilLabel(at("2026-11-30T15:00"), NOW)).toBe("15:00");
     expect(untilLabel(at("2026-12-01T14:00"), NOW)).toBe("завтра, 14:00");
+  });
+});
+
+describe("splitItems", () => {
+  it("splits on commas and lines, trims, drops empties", () => {
+    expect(splitItems("молоко, хлеб,\n сыр ,, \n")).toEqual({ items: ["молоко", "хлеб", "сыр"], rest: "" });
+    expect(splitItems("  ")).toEqual({ items: [], rest: "" });
+    expect(splitItems("яйца 10 шт")).toEqual({ items: ["яйца 10 шт"], rest: "" });
+  });
+  it("keeps what's beyond the limit for the field", () => {
+    const text = Array.from({ length: 32 }, (_, i) => `x${i}`).join(", ");
+    const { items, rest } = splitItems(text);
+    expect(items).toHaveLength(30);
+    expect(items[29]).toBe("x29");
+    expect(rest).toBe("x30, x31");
+  });
+});
+
+describe("time zones", () => {
+  it("labels without underscores", () => {
+    expect(tzLabel("America/New_York")).toBe("America/New York");
+  });
+  it("asks only when the zone differs and wasn't turned down", () => {
+    expect(shouldAskTz("Europe/Moscow", "Europe/Berlin", null)).toBe(true);
+    expect(shouldAskTz("Europe/Berlin", "Europe/Berlin", null)).toBe(false);
+    expect(shouldAskTz("Europe/Moscow", "Europe/Berlin", "Europe/Berlin")).toBe(false);
+    expect(shouldAskTz("Europe/Moscow", "Europe/Berlin", "Asia/Tbilisi")).toBe(true);
+    expect(shouldAskTz(undefined, "Europe/Berlin", null)).toBe(false);
+    expect(shouldAskTz("Europe/Moscow", "", null)).toBe(false);
+    // Another name, the same time: nothing to switch.
+    expect(shouldAskTz("Europe/Berlin", "Europe/Paris", null)).toBe(false);
   });
 });

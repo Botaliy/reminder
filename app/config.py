@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     # The weekly review invite: weekday (0 = Monday, 6 = Sunday) and local hour; -1 = none.
     review_weekday: int = 6
     review_hour: int = 19
+    # The evening wrap-up ("на сегодня осталось …"), at this local hour; -1 = none.
+    evening_hour: int = 21
 
     data_dir: Path = Path("data")
 
@@ -59,6 +61,12 @@ class Settings(BaseSettings):
                 people[int(user_id)] = name.strip() or user_id.strip()
         return people
 
+    @property
+    def admin(self) -> int | None:
+        """The first person in USERS: sees the error journal (/errors)."""
+        return next(iter(self.allowed), None)
+
     @cached_property
     def tz(self) -> ZoneInfo:
+        """The server's zone: the default for anyone who hasn't picked their own (/tz)."""
         return ZoneInfo(self.timezone)

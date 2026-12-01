@@ -13,8 +13,11 @@ task is theirs.
 Changes need "Content-Type: application/json": a page on another site can't
 send that without CORS, which this server doesn't allow, so the cookie can't
 be ridden by someone else's form (on top of SameSite=Lax).
+
+Open pages hear about changes over GET /api/events (app.live).
 """
 
+import asyncio
 import datetime
 import hashlib
 import hmac
@@ -35,12 +38,14 @@ from app.actions import (
     assignee_id,
     close_task,
     created,
+    created_all,
     list_id,
     plan_for,
     postpone_tomorrow,
     read_message,
     retimed,
     snooze_task,
+    streak_of,
     tell,
 )
 from app.calendar import feed
@@ -58,11 +63,12 @@ from app.db import (
     Task,
     repeat_fields,
 )
+from app.live import Hub
 from app.parse import MAX_TEXT_CHARS, ParseError, Parser, Result
-from app.prefs import CHANNELS, prefs_of
+from app.prefs import CHANNELS, prefs_json, prefs_of, tz_of, zone_name
 from app.push import Push, endpoint_ok, keys_ok
 from app.telegram import Telegram
-from app.times import after_quiet_hours, mask_days, mask_of
+from app.times import after_quiet_hours, at_hour, mask_days, mask_of
 
 log = logging.getLogger("reminders.web")
 
@@ -84,8 +90,13 @@ CSP = (
     "frame-ancestors 'self' https://web.telegram.org"
 )
 DIST = Path(__file__).resolve().parent.parent / "web" / "dist"
+# Items added to a list at once (POST /api/lists/{id}/items).
+MAX_ITEMS_AT_ONCE = 30
+# An open /api/events stream says this every so often: proxies drop idle connections.
+PING_SECONDS = 25
 
 USER = web.RequestKey("user", int)
+HUB = web.AppKey("hub", Hub)
 
 
 def check_init_data(init_data: str, bot_token: str, allowed: dict[int, str], now: float) -> int | None:
@@ -111,8 +122,10 @@ def check_init_data(init_data: str, bot_token: str, allowed: dict[int, str], now
     return None
 
 
-def task_json(task: Task, list_names: dict[int, str] | None = None) -> dict:
+def task_json(task: Task, list_names: dict[int, str] | None = None, streak: tuple[int, int] = (0, 0)) -> dict:
+    """streak: (in a row, done in 30 days) of a repeating task."""
     return {
+        "streak": streak[0], "done_30d": streak[1],
         "list_id": task.list_id, "list_name": (list_names or {}).get(task.list_id) if task.list_id else None,
         "someday": bool(task.someday), "planned_on": task.planned_on, "important": bool(task.important),
         "notes": task.notes, "checklist": task.items(), "is_copy": task.copy_of is not None,
@@ -136,9 +149,22 @@ def build_app(
     def now() -> int:
         return int(clock())
 
+    def tasks_json(tasks: list[Task]) -> list[dict]:
+        """With the streaks of the repeating ones, each in its assignee's zone."""
+        names, zones = store.list_names(), {}
+        out = []
+        for task in tasks:
+            streak = (0, 0)
+            if task.repeat and task.status == OPEN:
+                if task.assignee_id not in zones:
+                    zones[task.assignee_id] = tz_of(store, settings, task.assignee_id)
+                streak = streak_of(store, task, zones[task.assignee_id], now())
+            out.append(task_json(task, names, streak))
+        return out
+
     def tj(task: Task | None) -> dict:
         assert task is not None
-        return task_json(task, store.list_names())
+        return tasks_json([task])[0]
 
     def who(request: web.Request) -> int | None:
         scheme, _, init_data = request.headers.get("Authorization", "").partition(" ")
@@ -162,16 +188,26 @@ def build_app(
             if user_id is None:
                 return error(401, "Нужно войти")
             request[USER] = user_id
-        response = await handler(request)
-        response.headers["Cache-Control"] = "no-store"
+        try:
+            response = await handler(request)
+        except web.HTTPException:
+            raise
+        except Exception:
+            # Not the path: it may carry a login code. The route's pattern says enough.
+            resource = request.match_info.route.resource
+            log.exception("API %s %s failed", request.method, resource.canonical if resource else "?")
+            return error(500, "Что-то сломалось")
+        if not response.prepared:  # a stream (/api/events) sent its own headers already
+            response.headers["Cache-Control"] = "no-store"
         return response
 
     @web.middleware
     async def headers(request: web.Request, handler):
         response = await handler(request)
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("Referrer-Policy", "same-origin")
-        response.headers.setdefault("Content-Security-Policy", CSP)
+        if not response.prepared:
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            response.headers.setdefault("Referrer-Policy", "same-origin")
+            response.headers.setdefault("Content-Security-Policy", CSP)
         return response
 
     async def body(request: web.Request) -> dict:
@@ -252,15 +288,15 @@ def build_app(
 
     # --- tasks ------------------------------------------------------------
 
-    def valid_day(value: object) -> bool:
-        """A local date "YYYY-MM-DD" within a year from today."""
+    def valid_day(value: object, user_id: int) -> bool:
+        """A local date "YYYY-MM-DD" within a year from today (the person's today)."""
         if not isinstance(value, str):
             return False
         try:
             day = datetime.date.fromisoformat(value)
         except ValueError:
             return False
-        today = datetime.datetime.fromtimestamp(now(), settings.tz).date()
+        today = datetime.datetime.fromtimestamp(now(), tz_of(store, settings, user_id)).date()
         return abs((day - today).days) <= 366
 
     def clean_checklist(value: object) -> list[dict] | None:
@@ -329,6 +365,40 @@ def build_app(
             return error(400, "Не получилось создать список")
         return web.json_response({"list": made, "lists": store.lists_of(request[USER], now())}, status=201)
 
+    def my_list(request: web.Request) -> dict:
+        """The list in the address, one of mine or shared with me."""
+        list_id_ = request.match_info["list_id"]
+        lst = next((lst for lst in store.lists_of(request[USER], now()) if str(lst["id"]) == list_id_), None)
+        if lst is None:
+            raise web.HTTPNotFound(text='{"error": "Нет такого списка"}', content_type="application/json")
+        return lst
+
+    async def quick_list(request: web.Request) -> web.Response:
+        """{"on": true|false}: the owner makes a list a «перечень» or an ordinary one."""
+        user_id, data = request[USER], await body(request)
+        lst = my_list(request)
+        if not isinstance(data.get("on"), bool):
+            return error(400, "Непонятно, включить или выключить")
+        if lst["owner_id"] != user_id:
+            return error(403, "Менять список может только тот, кто его создал")
+        store.set_list_quick(lst["id"], user_id, data["on"])
+        return web.json_response({"lists": store.lists_of(user_id, now())})
+
+    async def add_items(request: web.Request) -> web.Response:
+        """{"texts": ["молоко", "хлеб"]}: tasks without a time in this list, as
+        they are (no AI); the others in a shared list hear once."""
+        user_id, data = request[USER], await body(request)
+        lst = my_list(request)
+        texts = data.get("texts")
+        if not isinstance(texts, list) or not 1 <= len(texts) <= MAX_ITEMS_AT_ONCE or not all(isinstance(t, str) for t in texts):
+            return error(400, "Пустой список")
+        cleaned = [text for text in map(clean_text, texts) if text]
+        if not cleaned:
+            return error(400, "Пустой список")
+        tasks = [store.add(user_id, user_id, text, None, now(), list_id=lst["id"]) for text in cleaned]
+        await created_all(tg, settings, tasks, now(), store)
+        return web.json_response({"tasks": tasks_json(tasks)}, status=201)
+
     async def list_tasks(request: web.Request) -> web.Response:
         """Open: mine and the ones I asked others for; done: either."""
         user_id = request[USER]
@@ -339,14 +409,15 @@ def build_app(
             offset = request.query.get("offset", "")
             # One more than a page: whether there's more to load.
             tasks = store.done_for(user_id, DONE_PAGE + 1, int(offset) if offset.isdigit() else 0)
-            names = store.list_names()
             return web.json_response({
-                "tasks": [task_json(t, names) for t in tasks[:DONE_PAGE]], "now": now(), "more": len(tasks) > DONE_PAGE,
+                "tasks": tasks_json(tasks[:DONE_PAGE]), "now": now(), "more": len(tasks) > DONE_PAGE,
             })
         else:
             tasks = store.open_for(user_id) + store.open_asked_by(user_id) + store.open_shared(user_id)
-        names = store.list_names()
-        return web.json_response({"tasks": [task_json(t, names) for t in tasks], "now": now()})
+            # For "Сделано N из M" in «Мой день»: the person's own today.
+            done_today = store.done_since(user_id, at_hour(now(), tz_of(store, settings, user_id), 0))
+            return web.json_response({"tasks": tasks_json(tasks), "now": now(), "done_today": done_today})
+        return web.json_response({"tasks": tasks_json(tasks), "now": now()})
 
     async def add_task(request: web.Request) -> web.Response:
         """{"text": "завтра в 10 позвонить"} is read by the AI; with a "due_at"
@@ -405,18 +476,17 @@ def build_app(
             user_id, for_whom, text, due_at, now(), repeat if due_at is not None else None, in_list, someday, important,
             every, before, mask,
         )
-        await created(tg, settings, task, now(), store)
         # "купить молоко, в 6 позвонить маме": the others came in the same answer.
-        more = []
-        for extra in others:
-            extra_task = store.add(
+        more = [
+            store.add(
                 user_id, assignee_id(settings, user_id, extra.assignee), extra.text, extra.due_at, now(), extra.repeat,
                 list_id(store, user_id, extra.list_name, settings.allowed), extra.someday, extra.important,
                 extra.every, extra.remind_before, extra.repeat_mask,
             )
-            await created(tg, settings, extra_task, now(), store)
-            more.append(tj(extra_task))
-        return web.json_response({"task": tj(task), "more": more}, status=201)
+            for extra in others
+        ]
+        await created_all(tg, settings, [task, *more], now(), store)
+        return web.json_response({"task": tj(task), "more": tasks_json(more)}, status=201)
 
     async def edit_task(request: web.Request) -> web.Response:
         """Everything is checked first: a bad field changes nothing."""
@@ -456,7 +526,7 @@ def build_app(
                 return error(400, "Непонятно, важно или нет")
             plain["important"] = int(data["important"])
         if "planned_on" in data:
-            if data["planned_on"] is not None and not valid_day(data["planned_on"]):
+            if data["planned_on"] is not None and not valid_day(data["planned_on"], request[USER]):
                 return error(400, "Непонятный день")
             plain["planned_on"] = data["planned_on"]
         if "notes" in data:
@@ -490,7 +560,7 @@ def build_app(
             store.set_assignee(task.id, assignee, now())
             moved = store.get(task.id)
             if moved:
-                await created(tg, settings, moved, now())
+                await created(tg, settings, moved, now(), store, shared=False)
         return web.json_response({"task": tj(store.get(task.id))})
 
     async def finish(request: web.Request, status: str) -> web.Response:
@@ -558,7 +628,7 @@ def build_app(
         current = now()
         # Its time has passed: the reminders pick up in half an hour (not at night).
         p = prefs_of(store, settings, task.assignee_id)
-        nag_at = after_quiet_hours(current + 1800, settings.tz, p.quiet_start, p.quiet_end)
+        nag_at = after_quiet_hours(current + 1800, p.tz, p.quiet_start, p.quiet_end)
         if task.copy_of is not None:
             # A done time of a repeating task: the task itself goes back to it.
             original = store.undo_advance(task.id, current, nag_at)
@@ -599,14 +669,14 @@ def build_app(
     # --- personal settings --------------------------------------------------
 
     async def get_settings(request: web.Request) -> web.Response:
-        return web.json_response(vars(prefs_of(store, settings, request[USER])))
+        return web.json_response(prefs_json(prefs_of(store, settings, request[USER])))
 
     async def patch_settings(request: web.Request) -> web.Response:
         data, fields = await body(request), {}
-        for key in ("quiet_start", "quiet_end", "digest_hour", "review_hour"):
+        for key in ("quiet_start", "quiet_end", "digest_hour", "review_hour", "evening_hour"):
             if key in data:
                 value = data[key]
-                low = -1 if key in ("digest_hour", "review_hour") else 0
+                low = -1 if key in ("digest_hour", "review_hour", "evening_hour") else 0
                 if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= 23:
                     return error(400, "Непонятный час")
                 fields[key] = value
@@ -614,9 +684,14 @@ def build_app(
             if data["channel"] not in CHANNELS:
                 return error(400, "Непонятно, куда присылать")
             fields["channel"] = data["channel"]
+        if "tz" in data:
+            name = zone_name(data["tz"])
+            if name is None:
+                return error(400, "Нет такого часового пояса")
+            fields["tz"] = name
         if fields:
             store.set_user_settings(request[USER], **fields)
-        return web.json_response(vars(prefs_of(store, settings, request[USER])))
+        return web.json_response(prefs_json(prefs_of(store, settings, request[USER])))
 
     async def calendar_info(request: web.Request) -> web.Response:
         return web.json_response(calendar_links(request, store.calendar_token(request[USER])))
@@ -631,17 +706,60 @@ def build_app(
         if user_id is None or user_id not in settings.allowed:
             return web.Response(status=404, text="Not found")
         host = (settings.web_url.split("://", 1)[-1].split("/")[0]) or request.host
-        body_text = feed(store.open_for(user_id), settings.tz, host, now(), settings.web_url)
+        body_text = feed(store.open_for(user_id), tz_of(store, settings, user_id), host, now(), settings.web_url)
         return web.Response(
             text=body_text, content_type="text/calendar", charset="utf-8",
             headers={"Cache-Control": "no-cache", "Referrer-Policy": "no-referrer"},
         )
+
+    # --- live updates -------------------------------------------------------
+
+    hub = Hub(store)
+
+    async def events(request: web.Request) -> web.StreamResponse:
+        """Server-sent events: "changed" whenever the database did (the page
+        fetches again), a ping comment now and then. Ends when the page goes
+        away (a write fails) or the server stops."""
+        stream = hub.open(request[USER])
+        response = web.StreamResponse(headers={
+            "Content-Type": "text/event-stream", "Cache-Control": "no-store", "X-Accel-Buffering": "no",
+            "X-Content-Type-Options": "nosniff",
+        })
+        try:
+            await response.prepare(request)
+            await response.write(b": ok\n\n")
+            while not stream.closed:
+                try:
+                    await asyncio.wait_for(stream.wake.wait(), PING_SECONDS)
+                except TimeoutError:
+                    await response.write(b": ping\n\n")
+                    continue
+                stream.wake.clear()
+                if not stream.closed:
+                    await response.write(b"event: changed\ndata: {}\n\n")
+        except ConnectionResetError:
+            pass  # the page went away
+        finally:
+            hub.drop(stream)
+        return response
+
+    async def run_hub(app: web.Application):
+        task = asyncio.create_task(hub.run())
+        yield
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    async def close_streams(app: web.Application) -> None:
+        hub.close_all()
 
     async def health(request: web.Request) -> web.Response:
         """503 when the bot or the scheduler has stopped working."""
         return web.Response(text="ok") if healthy() else web.Response(status=503, text="stuck")
 
     app = web.Application(middlewares=[headers, guard], client_max_size=64 * 1024)
+    app[HUB] = hub
+    app.cleanup_ctx.append(run_hub)
+    app.on_shutdown.append(close_streams)
     app.add_routes([
         web.post("/api/login", login_start),
         web.get("/api/login/{code}", login_poll),
@@ -662,6 +780,9 @@ def build_app(
         web.get("/cal/{token}.ics", calendar_feed),
         web.post("/api/lists", add_list),
         web.post("/api/lists/{list_id}/share", share_list),
+        web.post("/api/lists/{list_id}/quick", quick_list),
+        web.post("/api/lists/{list_id}/items", add_items),
+        web.get("/api/events", events),
         web.post("/api/push/subscribe", subscribe),
         web.post("/api/push/unsubscribe", unsubscribe),
         web.get("/health", health),

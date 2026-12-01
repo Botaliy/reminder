@@ -15,6 +15,7 @@ from aiohttp import web
 from app.bot import Bot
 from app.config import Settings
 from app.db import Store
+from app.errors import install as install_journal
 from app.parse import Parser
 from app.push import Push
 from app.scheduler import Scheduler
@@ -48,8 +49,10 @@ async def main() -> None:
 
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     store = Store(settings.data_dir / "reminders.db")
-    # A short timeout and one retry: updates are handled one at a time, so a hung
-    # API must not hold up everyone's buttons for minutes.
+    # Errors also go to the database: /errors, and a daily notice to the admin.
+    install_journal(store)
+    # A short timeout and one retry: one person's updates are handled one at a
+    # time, so a hung API must not hold up their buttons for minutes.
     api = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key, timeout=20.0, max_retries=1)
 
     async with aiohttp.ClientSession() as session:

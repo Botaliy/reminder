@@ -1,12 +1,21 @@
 import type { Task } from "../api";
 import { clock, dayTitle, doneDayTitle, showDue } from "../format";
 import { Icon } from "../icons";
-import { doneMore, doneTasks, loadMoreDone, found, groups, listFilter, managingLists, me, myDay, now, openTasks, reopenTask, week } from "../state";
+import { doneMore, doneTasks, doneToday, loadMoreDone, found, groups, listFilter, managingLists, me, myDay, now, openTasks, quickList, reopenTask, week } from "../state";
 import { Empty, isShared, personName } from "./ui";
 import { TaskRow, DoneRow } from "./TaskRow";
 
 export function MyDay() {
-  if (myDay.value.length === 0) {
+  const done = doneToday.value;
+  const left = myDay.value.length;
+  if (left === 0 && done > 0) {
+    return (
+      <Empty icon="check" title="На сегодня всё">
+        Сделано: {done}
+      </Empty>
+    );
+  }
+  if (left === 0) {
     return (
       <Empty icon="sun" title="На сегодня чисто">
         Открой задачу во «Все» и нажми «В мой день» — или добавь новую внизу.
@@ -14,11 +23,28 @@ export function MyDay() {
     );
   }
   return (
-    <ul class="tasks">
-      {myDay.value.map((task) => (
-        <TaskRow key={task.id} task={task} />
-      ))}
-    </ul>
+    <>
+      <Tally done={done} total={done + left} />
+      <ul class="tasks">
+        {myDay.value.map((task) => (
+          <TaskRow key={task.id} task={task} />
+        ))}
+      </ul>
+    </>
+  );
+}
+
+/** "Сделано 2 из 5" and a thin bar: the day's progress, quietly. */
+function Tally({ done, total }: { done: number; total: number }) {
+  return (
+    <div class="tally">
+      <span class="tally-text">
+        Сделано {done} из {total}
+      </span>
+      <div class="tally-bar" role="progressbar" aria-label="Сделано за сегодня" aria-valuemin={0} aria-valuemax={total} aria-valuenow={done}>
+        <span style={{ width: `${(done / total) * 100}%` }} />
+      </div>
+    </div>
   );
 }
 
@@ -60,6 +86,7 @@ export function SearchResults() {
 }
 
 export function OpenList() {
+  if (quickList.value) return <QuickList />;
   if (openTasks.value.length === 0) {
     return (
       <Empty icon="sparkles" title="Пока ничего не запланировано">
@@ -70,8 +97,9 @@ export function OpenList() {
   return (
     <>
       {groups.value.map((group) => (
-        <section class="block" key={group.title}>
+        <section class="block" key={group.key}>
           <h2 class={`block-title ${group.tone === "alert" ? "alert" : ""}`}>
+            {group.quick && <Icon name="cart" />}
             {group.title}
             <span class="block-count">{group.tasks.length}</span>
           </h2>
@@ -83,6 +111,26 @@ export function OpenList() {
         </section>
       ))}
     </>
+  );
+}
+
+/** One «перечень»: its items in the order they were added, the composer below adds more. */
+function QuickList() {
+  const list = quickList.value!;
+  const items = openTasks.value.filter((t) => t.list_id === list.id).sort((a, b) => a.id - b.id);
+  if (items.length === 0) {
+    return (
+      <Empty icon="cart" title={`В «${list.name}» пусто`}>
+        Напиши внизу через запятую: <i>молоко, хлеб, сыр</i>
+      </Empty>
+    );
+  }
+  return (
+    <ul class="tasks">
+      {items.map((task) => (
+        <TaskRow key={task.id} task={task} />
+      ))}
+    </ul>
   );
 }
 
@@ -147,6 +195,7 @@ export function ListFilter() {
       </button>
       {lists.map((l) => (
         <button key={l.id} class={`chip ${listFilter.value === l.id ? "on" : ""}`} onClick={() => (listFilter.value = l.id)}>
+          {l.quick && <Icon name="cart" />}
           {isShared(l) && <Icon name="users" />}
           {l.name}
           {counts.get(l.id) ? <span class="chip-count">{counts.get(l.id)}</span> : null}

@@ -10,7 +10,11 @@ A reminder goes to Telegram and, when the person turned it on in the web
 app, as a push notification to their browsers. Either is enough: if Telegram
 is down but a push went through, it counts as sent.
 
-Every morning (DIGEST_HOUR) each person gets the day's list in Telegram.
+Every morning (DIGEST_HOUR) each person gets the day's list in Telegram, and
+every evening (EVENING_HOUR) what's left of the day, to move it to tomorrow.
+Hours, days and quiet hours are each person's own, in their own time zone.
+
+The admin (the first in USERS) hears once a day if anything broke (/errors).
 
 Everything is in the database, so a restart loses nothing: whatever came due
 while the bot was down goes out on the first tick.
@@ -28,7 +32,7 @@ from app.db import OPEN, Store, Task
 from app.prefs import Prefs, prefs_of
 from app.push import Push
 from app.telegram import Telegram, TelegramError
-from app.times import after_quiet_hours, at_hour, in_quiet_hours
+from app.times import after_quiet_hours, at_hour, in_quiet_hours, local
 
 log = logging.getLogger("reminders.scheduler")
 
@@ -59,13 +63,12 @@ class Scheduler:
     def prefs(self, user_id: int) -> Prefs:
         return prefs_of(self.store, self.settings, user_id)
 
-    def next_nag(self, sent_at: int, nags_before: int, prefs: Prefs | None = None) -> int:
+    def next_nag(self, sent_at: int, nags_before: int, prefs: Prefs) -> int:
         if nags_before + 1 >= NAGS_BEFORE_DAILY:
             minutes = 24 * 60
         else:
             minutes = NAG_MINUTES[min(nags_before, len(NAG_MINUTES) - 1)]
-        quiet = (prefs.quiet_start, prefs.quiet_end) if prefs else (self.settings.quiet_start, self.settings.quiet_end)
-        return after_quiet_hours(sent_at + minutes * 60, self.settings.tz, *quiet)
+        return after_quiet_hours(sent_at + minutes * 60, prefs.tz, prefs.quiet_start, prefs.quiet_end)
 
     async def run(self) -> None:
         while True:
@@ -86,12 +89,13 @@ class Scheduler:
                     await self.remind(fresh, now)
             except Exception:
                 log.exception("Reminder %s failed", task.id)
-        try:
-            await self.digests(now)
-            await self.review_invites(now)
-            await self.tell_askers(now)
-        except Exception:
-            log.exception("Digests failed")
+        for job in (self.digests, self.evenings, self.review_invites, self.tell_askers, self.error_notice):
+            # Each on its own: a broken digest must not stop the evening wrap-up.
+            try:
+                await job(now)
+            except Exception:
+                log.exception("%s failed", job.__name__)
+        # Housekeeping for the whole server: its own zone's day is as good as any.
         today = datetime.datetime.fromtimestamp(now, self.settings.tz).date().isoformat()
         if today != self.cleaned_on:
             self.cleaned_on = today
@@ -102,11 +106,11 @@ class Scheduler:
     async def remind(self, task: Task, now: int) -> None:
         assert task.next_at is not None
         s = self.settings
-        text, buttons = views.reminder(task, s.allowed, s.tz, now)
         prefs = self.prefs(task.assignee_id)
+        text, buttons = views.reminder(task, s.allowed, prefs.tz, now)
         pushed = 0
         if self.push and prefs.channel in ("both", "push"):
-            pushed = await self.push.send(task.assignee_id, views.push_payload(task, s.allowed, s.tz, now))
+            pushed = await self.push.send(task.assignee_id, views.push_payload(task, s.allowed, prefs.tz, now))
         msg_id = None
         # "Only push" with no browser that took it: Telegram after all.
         if prefs.channel != "push" or not pushed:
@@ -132,14 +136,13 @@ class Scheduler:
     async def tell_askers(self, now: int) -> None:
         """"⏳ Лена ещё не отметила …": once per task, not at night."""
         s = self.settings
-        hour = datetime.datetime.fromtimestamp(now, s.tz).hour
         for task in self.store.overdue_for_askers(now - ASKER_AFTER_SECONDS):
             p = self.prefs(task.owner_id)
-            if in_quiet_hours(hour, p.quiet_start, p.quiet_end):
+            if in_quiet_hours(local(now, p.tz).hour, p.quiet_start, p.quiet_end):
                 continue
             self.store.mark_asker_told(task.id)
             if task.owner_id in s.allowed:
-                text, buttons = views.still_open(task, s.allowed.get(task.assignee_id, "?"), s.tz, now)
+                text, buttons = views.still_open(task, s.allowed.get(task.assignee_id, "?"), p.tz, now)
                 try:
                     await self.tg.send(task.owner_id, text, buttons)
                 except TelegramError as e:
@@ -148,13 +151,14 @@ class Scheduler:
     async def review_invites(self, now: int) -> None:
         """Once a week: "разберём входящие?" to whoever has something to sort."""
         s = self.settings
-        moment = datetime.datetime.fromtimestamp(now, s.tz)
-        if moment.weekday() != s.review_weekday:
-            return
-        year, week, _ = moment.isocalendar()
-        key = f"review-{year}-W{week:02d}"
         for user_id in s.allowed:
-            hour = self.prefs(user_id).review_hour
+            p = self.prefs(user_id)
+            moment = local(now, p.tz)
+            if moment.weekday() != s.review_weekday:
+                continue
+            year, week, _ = moment.isocalendar()
+            key = f"review-{year}-W{week:02d}"
+            hour = p.review_hour
             if hour < 0 or not hour <= moment.hour < hour + DIGEST_WINDOW_HOURS:
                 continue
             if self.store.digest_sent(user_id, key):
@@ -173,15 +177,16 @@ class Scheduler:
 
     async def digests(self, now: int) -> None:
         s = self.settings
-        moment = datetime.datetime.fromtimestamp(now, s.tz)
-        day, day_end = moment.date().isoformat(), at_hour(now, s.tz, 0, days=1)
         for user_id in s.allowed:
-            hour = self.prefs(user_id).digest_hour
+            p = self.prefs(user_id)
+            moment = local(now, p.tz)
+            day, day_end = moment.date().isoformat(), at_hour(now, p.tz, 0, days=1)
+            hour = p.digest_hour
             if hour < 0 or not hour <= moment.hour < hour + DIGEST_WINDOW_HOURS:
                 continue
             if self.store.digest_sent(user_id, day):
                 continue
-            found = views.digest(self.store.open_for(user_id), s.tz, now, day_end, day, s.web_url)
+            found = views.digest(self.store.open_for(user_id), p.tz, now, day_end, day, s.web_url, self.store.quick_list_ids())
             if found:
                 text, buttons = found
                 try:
@@ -191,3 +196,47 @@ class Scheduler:
                     log.warning("Digest for %s not sent: %s", user_id, e)
                     continue
             self.store.mark_digest(user_id, day)
+
+    async def evenings(self, now: int) -> None:
+        """At the person's evening hour: what's left of today, once a day,
+        only when something is."""
+        s = self.settings
+        for user_id in s.allowed:
+            p = self.prefs(user_id)
+            moment = local(now, p.tz)
+            hour, key = p.evening_hour, f"evening-{moment.date().isoformat()}"
+            if hour < 0 or not hour <= moment.hour < hour + DIGEST_WINDOW_HOURS:
+                continue
+            if self.store.digest_sent(user_id, key):
+                continue
+            left = self.store.left_today(user_id, now, moment.date().isoformat())
+            if left:
+                text, buttons = views.evening(left, s.web_url)
+                try:
+                    await self.tg.send(user_id, text, buttons)
+                except TelegramError as e:
+                    log.warning("Evening wrap-up for %s not sent: %s", user_id, e)
+                    continue
+            self.store.mark_digest(user_id, key)
+
+    async def error_notice(self, now: int) -> None:
+        """"⚠️ Ошибок за сутки: N" to the admin: at most once a day, not in
+        their quiet hours, and only about errors no notice counted yet."""
+        admin = self.settings.admin
+        if admin is None:
+            return
+        p = self.prefs(admin)
+        moment = local(now, p.tz)
+        key = f"errors-{moment.date().isoformat()}"
+        if in_quiet_hours(moment.hour, p.quiet_start, p.quiet_end) or self.store.digest_sent(admin, key):
+            return
+        count, newest = self.store.untold_errors()
+        if not count:
+            return
+        try:
+            await self.tg.send(admin, views.errors_notice(count))
+        except TelegramError as e:
+            log.warning("Error notice not sent: %s", e)
+            return
+        self.store.errors_told(newest)
+        self.store.mark_digest(admin, key)

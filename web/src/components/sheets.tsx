@@ -1,7 +1,24 @@
 import { useEffect, useState } from "preact/hooks";
-import { api, type Channel, type Prefs } from "../api";
+import { api, type Channel } from "../api";
+import { deviceTz, tzLabel } from "../format";
 import { Icon } from "../icons";
-import { addList, commandAnswer, runPlan, snoozeTask, snoozing, showingCalendar, showingSettings, managingLists, me, shareList, showToast } from "../state";
+import {
+  addList,
+  commandAnswer,
+  loadPrefs,
+  prefs,
+  runPlan,
+  savePrefs,
+  setListQuick,
+  snoozeTask,
+  snoozing,
+  showingCalendar,
+  showingSettings,
+  managingLists,
+  me,
+  shareList,
+  showToast,
+} from "../state";
 import { Sheet, Group, isShared, personName } from "./ui";
 
 const HOURS = Array.from({ length: 24 }, (_, h) => h);
@@ -11,21 +28,16 @@ const CHANNELS: [Channel, string][] = [
   ["push", "Только push"],
 ];
 
-/** Each person's own: digest and review hours, quiet hours, where reminders go. */
+/** Each person's own: digest, evening and review hours, quiet hours, where reminders go, the time zone. */
 export function SettingsSheet() {
-  const [prefs, setPrefs] = useState<Prefs | null>(null);
   const close = () => (showingSettings.value = false);
   useEffect(() => {
-    api<Prefs>("GET", "settings").then(setPrefs, () => showToast("Не получилось загрузить настройки"));
+    // Fresh each time: the bot may have changed them.
+    void loadPrefs().then(() => prefs.value || showToast("Не получилось загрузить настройки"));
   }, []);
-
-  async function change(changes: Partial<Prefs>) {
-    try {
-      setPrefs(await api<Prefs>("PATCH", "settings", changes));
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : "Не получилось сохранить");
-    }
-  }
+  const change = savePrefs;
+  const p = prefs.value;
+  const device = deviceTz();
 
   const hourSelect = (value: number, onChange: (h: number) => void, label: string, off?: string) => (
     <select class="input" aria-label={label} value={value} onChange={(e) => onChange(Number(e.currentTarget.value))}>
@@ -40,31 +52,43 @@ export function SettingsSheet() {
 
   return (
     <Sheet title="Мои настройки" icon="sliders" onClose={close}>
-      {prefs && (
+      {p && (
         <>
           <Group icon="sun" label="Утренняя сводка">
-            {hourSelect(prefs.digest_hour, (h) => change({ digest_hour: h }), "Час утренней сводки", "Не присылать")}
+            {hourSelect(p.digest_hour, (h) => change({ digest_hour: h }), "Час утренней сводки", "Не присылать")}
+          </Group>
+          <Group icon="moon" label="Вечерний итог">
+            {hourSelect(p.evening_hour ?? -1, (h) => change({ evening_hour: h }), "Час вечернего итога", "Не присылать")}
+            <p class="muted small">Что осталось на сегодня — и кнопка перенести на завтра.</p>
           </Group>
           <Group icon="inbox" label="Разбор недели (воскресенье)">
-            {hourSelect(prefs.review_hour, (h) => change({ review_hour: h }), "Час разбора недели", "Не предлагать")}
+            {hourSelect(p.review_hour, (h) => change({ review_hour: h }), "Час разбора недели", "Не предлагать")}
           </Group>
           <Group icon="bellOff" label="Тихие часы — повторы ждут утра">
             <div class="row">
-              {hourSelect(prefs.quiet_start, (h) => change({ quiet_start: h }), "Начало тихих часов")}
+              {hourSelect(p.quiet_start, (h) => change({ quiet_start: h }), "Начало тихих часов")}
               <span class="muted">—</span>
-              {hourSelect(prefs.quiet_end, (h) => change({ quiet_end: h }), "Конец тихих часов")}
+              {hourSelect(p.quiet_end, (h) => change({ quiet_end: h }), "Конец тихих часов")}
             </div>
-            {prefs.quiet_start === prefs.quiet_end && <p class="muted small">Одинаковые часы — тихих часов нет.</p>}
+            {p.quiet_start === p.quiet_end && <p class="muted small">Одинаковые часы — тихих часов нет.</p>}
           </Group>
           <Group icon="bell" label="Куда присылать напоминания">
             <div class="chips">
               {CHANNELS.map(([key, label]) => (
-                <button key={key} class={`chip ${prefs.channel === key ? "on" : ""}`} aria-pressed={prefs.channel === key} onClick={() => change({ channel: key })}>
+                <button key={key} class={`chip ${p.channel === key ? "on" : ""}`} aria-pressed={p.channel === key} onClick={() => change({ channel: key })}>
                   {label}
                 </button>
               ))}
             </div>
             <p class="muted small">«Только push» без включённых уведомлений в браузере всё равно придёт в Telegram.</p>
+          </Group>
+          <Group icon="globe" label="Часовой пояс">
+            <p class="tz">{p.tz ? tzLabel(p.tz) : "Не задан"}</p>
+            {device && device !== p.tz && (
+              <button class="button ghost" onClick={() => change({ tz: device })}>
+                Взять с этого устройства: {tzLabel(device)}
+              </button>
+            )}
           </Group>
         </>
       )}
@@ -160,11 +184,15 @@ export function ListsSheet() {
         {(me.value?.lists ?? []).map((l) => (
           <li key={l.id}>
             <span class="list-name">
-              <Icon name={isShared(l) ? "users" : "list"} />
+              <Icon name={l.quick ? "cart" : isShared(l) ? "users" : "list"} />
               {l.name}
             </span>
             {l.owner_id === myId ? (
               <span class="chips">
+                <button class={`chip small ${l.quick ? "on" : ""}`} aria-pressed={l.quick} onClick={() => setListQuick(l, !l.quick)}>
+                  <Icon name="cart" />
+                  перечень
+                </button>
                 {others.map((p) => {
                   const on = l.members.includes(p.id);
                   return (
@@ -186,6 +214,9 @@ export function ListsSheet() {
           </li>
         ))}
       </ul>
+      {(me.value?.lists ?? []).some((l) => l.owner_id === myId) && (
+        <p class="muted small">Перечень — список без времени и напоминаний: покупки, что взять в поездку.</p>
+      )}
       {others.length > 0 && <p class="muted small">Нажми на имя, чтобы открыть список: его задачи увидят оба, отмечать может любой.</p>}
       <form
         class="new-list"

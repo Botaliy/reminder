@@ -1,19 +1,27 @@
 """What the bot and the web app both do: read a message with the AI (within
 the daily budget), create a task (telling the person it's for), and close one
 (a repeating task moves on, the live reminder in Telegram follows, the person
-who asked hears it's done)."""
+who asked hears it's done).
+
+Times are read and shown in each person's own zone (app.prefs.tz_of): a
+message in the writer's, what someone is shown in theirs, and a task's own
+arithmetic (the next time of a repeat, "same time tomorrow") in the zone of
+the person it's for.
+"""
 
 import datetime
 import logging
 import secrets
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo
 
 from app import views
 from app.config import Settings
 from app.db import CANCELLED, DONE, OPEN, Store, Task
 from app.parse import MAX_TEXT_CHARS, Parser, PlanResult, Result, Step, plan_command
+from app.prefs import tz_of
 from app.telegram import Telegram, TelegramError
-from app.times import before_label, local, next_occurrence, same_time_tomorrow, show
+from app.times import before_label, local, next_occurrence, same_time_tomorrow, show, to_ts
 
 log = logging.getLogger("reminders.actions")
 
@@ -27,12 +35,16 @@ async def read_message(
     task_for_when: str | None = None,
 ) -> Result:
     """Raises LimitReached, or ParseError when the AI doesn't answer."""
-    day = datetime.datetime.fromtimestamp(now, settings.tz).date().isoformat()
+    tz = tz_of(store, settings, user_id)
+    day = datetime.datetime.fromtimestamp(now, tz).date().isoformat()
     if store.ai_requests(user_id, day) >= settings.ai_daily_per_user:
         raise LimitReached
     others = [name for uid, name in settings.allowed.items() if uid != user_id]
-    lists = [label for label, _ in list_choices(store, user_id, settings.allowed, now)]
-    result = await parser.parse(text, settings.tz, now, task_for_when, people=others, lists=lists)
+    choices = list_choices(store, user_id, settings.allowed, now)
+    quick_ids = store.quick_list_ids()
+    lists = [label for label, _ in choices]
+    quick = [label for label, i in choices if i in quick_ids]
+    result = await parser.parse(text, tz, now, task_for_when, people=others, lists=lists, quick_lists=quick)
     store.add_ai_usage(user_id, day, result.input_tokens, result.output_tokens)
     return result
 
@@ -75,19 +87,37 @@ async def tell(tg: Telegram, user_id: int, text: str, buttons=None) -> None:
         log.warning("Couldn't tell %s: %s", user_id, e)
 
 
-async def created(tg: Telegram, settings: Settings, task: Task, now: int, store: Store | None = None) -> None:
-    """A task set for someone else: they hear about it right away. One added
-    to a shared list: everyone else in it hears too ("в Покупки: молоко")."""
-    if task.owner_id != task.assignee_id:
-        text, buttons = views.assigned(task, settings.allowed.get(task.owner_id, "?"), settings.tz, now)
-        await tell(tg, task.assignee_id, text, buttons)
-    if store and task.list_id is not None:
-        members = store.list_members(task.list_id)
-        if len(members) > 1:
-            text = views.added_to_shared(task, store.list_name(task.list_id) or "?", settings.allowed.get(task.owner_id, "?"))
-            for member in members:
-                if member not in (task.owner_id, task.assignee_id) and member in settings.allowed:
-                    await tell(tg, member, text)
+async def created(tg: Telegram, settings: Settings, task: Task, now: int, store: Store, shared: bool = True) -> None:
+    await created_all(tg, settings, [task], now, store, shared)
+
+
+async def created_all(
+    tg: Telegram, settings: Settings, tasks: list[Task], now: int, store: Store, shared: bool = True,
+) -> None:
+    """Tasks from one message (or request): one set for someone else, they
+    hear about it right away. Ones added to a shared list (unless not shared:
+    an old task given to someone else): everyone else in it hears too, once
+    per list ("🗂 Лена → «Покупки»: молоко, хлеб")."""
+    for task in tasks:
+        if task.owner_id != task.assignee_id:
+            tz = tz_of(store, settings, task.assignee_id)
+            text, buttons = views.assigned(task, settings.allowed.get(task.owner_id, "?"), tz, now)
+            await tell(tg, task.assignee_id, text, buttons)
+    by_list: dict[int, list[Task]] = {}
+    for task in tasks:
+        if shared and task.list_id is not None:
+            by_list.setdefault(task.list_id, []).append(task)
+    for in_list, group in by_list.items():
+        members = store.list_members(in_list)
+        if len(members) < 2:
+            continue
+        # The ones it was set for heard already; the writer knows.
+        skip = {t.owner_id for t in group} | {t.assignee_id for t in group}
+        who = settings.allowed.get(group[0].owner_id, "?")
+        text = views.added_to_shared([t.text for t in group], store.list_name(in_list) or "?", who)
+        for member in members:
+            if member not in skip and member in settings.allowed:
+                await tell(tg, member, text)
 
 
 @dataclass
@@ -107,21 +137,26 @@ async def close_task(
     was pressed on) loses its buttons; if someone else asked for the task,
     they're told."""
     undo_id = task.id
+    tz = tz_of(store, settings, task.assignee_id)
     if status == DONE and task.repeat and task.due_at is not None:
-        day = task.repeat_day or local(task.due_at, settings.tz).day
-        next_due = next_occurrence(task.due_at, task.repeat, settings.tz, now, day, task.repeat_every, task.repeat_mask)
+        day = task.repeat_day or local(task.due_at, tz).day
+        next_due = next_occurrence(task.due_at, task.repeat, tz, now, day, task.repeat_every, task.repeat_mask)
         copy_id = store.advance(task.id, next_due, now, day if task.repeat in ("monthly", "yearly") else None, by=by)
         if copy_id is None:
             return None
         undo_id = copy_id
-        view = views.done_repeating(task, next_due, settings.tz, now)
+        moved = store.get(task.id)
+        streak = streak_of(store, moved, tz, now)[0] if moved else 0
+        # The live reminder is in the assignee's chat, the button may be in someone else's.
+        assignee_view = views.done_repeating(task, next_due, tz, now, streak)
+        view = views.done_repeating(task, next_due, tz_of(store, settings, by), now, streak)
     else:
         if not store.finish(task.id, status, now, by=by):
             return None
-        view = views.done(task) if status == DONE else views.deleted(task)
+        view = assignee_view = views.done(task) if status == DONE else views.deleted(task)
 
     if task.msg_id and task.msg_id != skip_msg:
-        await tg.edit(task.assignee_id, task.msg_id, view)
+        await tg.edit(task.assignee_id, task.msg_id, assignee_view)
     # Whoever asked for it or was to do it, if it wasn't them.
     who = settings.allowed.get(by, "?")
     for person in dict.fromkeys((task.owner_id, task.assignee_id)):
@@ -143,7 +178,7 @@ async def _snooze_until(
     """The live reminder (unless it's skip_msg, where the button was pressed) says when."""
     store.snooze(task.id, until)
     if task.msg_id and task.msg_id != skip_msg:
-        await tg.edit(task.assignee_id, task.msg_id, views.snoozed(task, until, settings.tz, now))
+        await tg.edit(task.assignee_id, task.msg_id, views.snoozed(task, until, tz_of(store, settings, task.assignee_id), now))
     return until
 
 
@@ -153,7 +188,7 @@ async def postpone_tomorrow(
     """"Завтра": a one-off task really moves to this time tomorrow (it's no
     longer overdue, the asker isn't told); a repeating one is only snoozed, so
     the series keeps its time. Returns the new time."""
-    until = same_time_tomorrow(now, settings.tz)
+    until = same_time_tomorrow(now, tz_of(store, settings, task.assignee_id))
     if task.repeat:
         return await _snooze_until(store, tg, settings, task, until, now, skip_msg)
     store.set_due(task.id, until, now)
@@ -170,9 +205,55 @@ async def retimed(
     if not task or task.due_at == before.due_at:
         return
     if before.msg_id and before.msg_id != skip_msg:
-        await tg.edit(before.assignee_id, before.msg_id, views.moved(task, settings.tz, now))
+        await tg.edit(before.assignee_id, before.msg_id, views.moved(task, tz_of(store, settings, before.assignee_id), now))
     if by != task.assignee_id:
-        await tell(tg, task.assignee_id, views.moved_by(task, settings.allowed.get(by, "?"), settings.tz, now))
+        tz = tz_of(store, settings, task.assignee_id)
+        await tell(tg, task.assignee_id, views.moved_by(task, settings.allowed.get(by, "?"), tz, now))
+
+
+async def move_left_to_tomorrow(store: Store, tg: Telegram, settings: Settings, user_id: int, now: int) -> int:
+    """The evening's "➡️ Всё на завтра": what's left today (worked out again
+    now, so an old message still does the right thing) moves to tomorrow — a
+    timed task to its own clock time, a planned one to tomorrow's date.
+    Returns how many moved."""
+    tz = tz_of(store, settings, user_id)
+    today = local(now, tz).date()
+    tomorrow = today + datetime.timedelta(days=1)
+    moved = 0
+    for task in store.left_today(user_id, now, today.isoformat()):
+        if task.due_at is not None:
+            due = to_ts(datetime.datetime.combine(tomorrow, local(task.due_at, tz).time(), tz))
+            if store.set_due(task.id, due, now):
+                await retimed(store, tg, settings, task, user_id, now)
+                moved += 1
+        elif store.set_fields(task.id, planned_on=tomorrow.isoformat()):
+            moved += 1
+    return moved
+
+
+# --- streaks of repeating tasks -------------------------------------------------
+
+STREAK_WINDOW = 30 * 24 * 3600
+
+
+def streak_of(store: Store, task: Task, tz: ZoneInfo, now: int) -> tuple[int, int]:
+    """(streak, done in the last 30 days) of a repeating task. The streak is
+    how many of the latest times in a row were done: each done copy's next
+    time must be the next newer copy's time (the task's own for the newest),
+    the first gap ends it."""
+    if not task.repeat or task.copy_of is not None or task.status != OPEN:
+        return 0, 0
+    copies = store.copies_of(task.id)
+    expected, streak = task.due_at, 0
+    for copy in copies:
+        assert copy.due_at is not None
+        day = copy.repeat_day or local(copy.due_at, tz).day
+        if next_occurrence(copy.due_at, task.repeat, tz, copy.due_at, day, task.repeat_every, task.repeat_mask) != expected:
+            break
+        streak += 1
+        expected = copy.due_at
+    recent = sum(1 for c in copies if c.done_at is not None and c.done_at >= now - STREAK_WINDOW)
+    return streak, recent
 
 
 # --- commands about existing tasks --------------------------------------------
@@ -181,10 +262,10 @@ MAX_CONTEXT_TASKS = 100
 PLAN_SECONDS = 600
 
 
-def task_line(task: Task, settings: Settings, now: int, list_names: dict[int, str], user_id: int) -> str:
-    """One line of <tasks> for the AI: id | text | when | list | marks."""
+def task_line(task: Task, settings: Settings, now: int, list_names: dict[int, str], user_id: int, tz: ZoneInfo) -> str:
+    """One line of <tasks> for the AI: id | text | when (in the asker's zone) | list | marks."""
     if task.due_at is not None:
-        when = show(task.due_at, settings.tz, now)
+        when = show(task.due_at, tz, now)
     else:
         when = "когда-нибудь" if task.someday else ("в плане на " + task.planned_on if task.planned_on else "без времени")
     marks = []
@@ -208,7 +289,8 @@ async def plan_for(
     """The AI's plan for a command, over the tasks this person can touch (or
     just `only`: a reply to the message about it). Raises LimitReached or
     ParseError like read_message."""
-    day = datetime.datetime.fromtimestamp(now, settings.tz).date().isoformat()
+    tz = tz_of(store, settings, user_id)
+    day = datetime.datetime.fromtimestamp(now, tz).date().isoformat()
     if store.ai_requests(user_id, day) >= settings.ai_daily_per_user:
         raise LimitReached
     if only:
@@ -217,9 +299,9 @@ async def plan_for(
         tasks = list({t.id: t for t in store.open_for(user_id) + store.open_asked_by(user_id) + store.open_shared(user_id)}.values())
         tasks = tasks[:MAX_CONTEXT_TASKS]
     names = store.list_names()
-    lines = [task_line(t, settings, now, names, user_id) for t in tasks]
+    lines = [task_line(t, settings, now, names, user_id, tz) for t in tasks]
     lists = [label for label, _ in list_choices(store, user_id, settings.allowed, now)]
-    result = await plan_command(parser, text, lines, {t.id for t in tasks}, lists, settings.tz, now)
+    result = await plan_command(parser, text, lines, {t.id for t in tasks}, lists, tz, now)
     store.add_ai_usage(user_id, day, result.input_tokens, result.output_tokens)
     return result
 

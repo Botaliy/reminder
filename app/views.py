@@ -27,7 +27,8 @@ HELP = (
     "/lists — списки, /newlist Название — новый список\n"
     "/share Покупки Лена — открыть список, /unshare — закрыть\n"
     "/calendar — задачи в Календаре iPhone, Mac или Google\n"
-    "/settings — время сводки, тихие часы, куда присылать напоминания"
+    "/settings — время сводки, тихие часы, куда присылать напоминания\n"
+    "/tz — часовой пояс, например /tz Asia/Tbilisi"
 )
 LIMIT_REACHED = "На сегодня лимит разборов исчерпан, завтра снова заработает. Время можно выбрать кнопками."
 PICK_WITH_BUTTONS = "ИИ сейчас не отвечает, не могу разобрать время. Выбери кнопкой выше или попробуй через минуту."
@@ -166,8 +167,13 @@ def calendar_help(url: str, new: bool) -> str:
     )
 
 
-def added_to_shared(task: Task, list_name: str, who: str) -> str:
-    return f"🗂 {esc(who)} → «{esc(list_name)}»: {esc(task.text)}"
+def added_to_shared(texts: list[str], list_name: str, who: str) -> str:
+    return f"🗂 {esc(who)} → «{esc(list_name)}»: {esc(', '.join(texts))}"
+
+
+def quick_added(list_name: str, texts: list[str]) -> str:
+    """The one answer for all the items a message put into a quick list."""
+    return f"🛒 {esc(list_name)}: {esc(', '.join(texts))}"
 
 
 def shared_list(list_name: str, owner: str) -> str:
@@ -180,8 +186,13 @@ def closed_by(task: Task, who: str, status: str) -> str:
     return f"{'✅' if status == 'done' else '🗑'} {esc(who)}: {what} — {esc(task.text)}"
 
 
-def done_repeating(task: Task, next_due: int, tz: ZoneInfo, now: int) -> str:
-    return f"✅ <s>{esc(task.text)}</s>\n🔁 Следующий раз {show(next_due, tz, now)}"
+# A streak this long is worth a word.
+STREAK_SHOWN_FROM = 3
+
+
+def done_repeating(task: Task, next_due: int, tz: ZoneInfo, now: int, streak: int = 0) -> str:
+    fire = f" · 🔥 {streak} подряд" if streak >= STREAK_SHOWN_FROM else ""
+    return f"✅ <s>{esc(task.text)}</s>\n🔁 Следующий раз {show(next_due, tz, now)}{fire}"
 
 
 def ask_when(task: Task, tz: ZoneInfo, now: int) -> tuple[str, Buttons]:
@@ -220,9 +231,13 @@ def settings_view(p: Prefs) -> tuple[str, Buttons]:
 
     quiet = "выкл." if p.quiet_start == p.quiet_end else f"{p.quiet_start}:00–{p.quiet_end}:00"
     return (
-        "⚙️ <b>Мои настройки</b>\nНажимай на кнопку — значение меняется по кругу.",
+        (
+            "⚙️ <b>Мои настройки</b>\nНажимай на кнопку — значение меняется по кругу.\n"
+            f"🌍 Часовой пояс: {esc(p.tz.key)} — сменить: /tz"
+        ),
         [
             [(f"☀️ Утренняя сводка: {hour(p.digest_hour)}", "st:0:digest")],
+            [(f"🌆 Итог вечера: {hour(p.evening_hour)}", "st:0:evening")],
             [(f"🗂 Разбор недели (вс): {hour(p.review_hour)}", "st:0:review")],
             [(f"🌙 Тихие часы: {quiet}", "st:0:quiet")],
             [(f"📨 Напоминания: {CHANNEL_LABELS[p.channel]}", "st:0:channel")],
@@ -254,18 +269,20 @@ MAX_LISTED = 25
 
 def task_list(
     tasks: list[Task], asked: list[Task], tz: ZoneInfo, now: int, names: dict[int, str],
-    list_names: dict[int, str] | None = None, shared: list[Task] | None = None,
+    list_names: dict[int, str] | None = None, shared: list[Task] | None = None, quick: set[int] | None = None,
 ) -> tuple[str, Buttons]:
-    """By section: timed, the inbox, "когда-нибудь", asked of others, then
-    other people's tasks in shared lists."""
-    shared = shared or []
+    """By section: timed, the inbox, "когда-нибудь", quick lists' items, asked
+    of others, then other people's tasks in shared lists."""
+    shared, quick = shared or [], quick or set()
     if not tasks and not asked and not shared:
         return "Ничего не запланировано. Напиши, что напомнить.", []
     list_names = list_names or {}
+    untimed = [t for t in tasks if t.due_at is None and t.list_id not in quick]
     sections = [
         ("⏰ <b>По времени</b>", [t for t in tasks if t.due_at is not None]),
-        ("📥 <b>Входящие</b>", [t for t in tasks if t.due_at is None and not t.someday]),
-        ("💭 <b>Когда-нибудь</b>", [t for t in tasks if t.due_at is None and t.someday]),
+        ("📥 <b>Входящие</b>", [t for t in untimed if not t.someday]),
+        ("💭 <b>Когда-нибудь</b>", [t for t in untimed if t.someday]),
+        ("🛒 <b>Перечни</b>", [t for t in tasks if t.due_at is None and t.list_id in quick]),
         ("👥 <b>Попросил других</b>", asked),
         ("🗂 <b>В общих списках</b>", shared),
     ]
@@ -304,8 +321,10 @@ def lists_view(lists: list[dict], counts: dict[int, int], user_id: int, names: d
             people = f" <i>(список {esc(names.get(lst['owner_id'], '?'))})</i>"
         elif lst["members"]:
             people = " <i>(+ " + ", ".join(esc(names.get(m, "?")) for m in lst["members"]) + ")</i>"
-        lines.append(f"• {esc(lst['name'])}{people} — {counts.get(lst['id'], 0)}")
+        mark = "🛒 " if lst.get("quick") else ""
+        lines.append(f"• {mark}{esc(lst['name'])}{people} — {counts.get(lst['id'], 0)}")
     lines.append(
+        "\n🛒 — перечень: пункты без времени, бот не спрашивает «когда?»."
         "\nНовый: /newlist Название. Список подбирается сам по смыслу задачи."
         "\nОткрыть список: /share Покупки Лена, закрыть: /unshare Покупки Лена."
     )
@@ -350,14 +369,16 @@ NOTHING_TO_REVIEW = "Разбирать нечего: входящие пуст�
 
 
 def digest(
-    tasks: list[Task], tz: ZoneInfo, now: int, day_end: int, today: str, web_url: str = "",
+    tasks: list[Task], tz: ZoneInfo, now: int, day_end: int, today: str, web_url: str = "", quick: set[int] | None = None,
 ) -> tuple[str, Buttons] | None:
     """The morning list: what's due today (and still hanging from before), what
-    was planned for today, and how many wait in the inbox; with buttons to sort
-    the inbox and open the app. None when there's nothing to say."""
+    was planned for today, and how many wait in the inbox (quick lists' items
+    don't: they're not to sort); with buttons to sort the inbox and open the
+    app. None when there's nothing to say."""
+    quick = quick or set()
     timed = [t for t in tasks if t.due_at is not None and t.due_at < day_end]
     planned = [t for t in tasks if t.due_at is None and t.planned_on and t.planned_on <= today]
-    inbox = sum(1 for t in tasks if t.due_at is None and not t.someday and not t.planned_on)
+    inbox = sum(1 for t in tasks if t.due_at is None and not t.someday and not t.planned_on and t.list_id not in quick)
     if not timed and not planned and not inbox:
         return None
     lines = ["☀️ <b>На сегодня</b>"]
@@ -373,3 +394,53 @@ def digest(
     if web_url:
         buttons.append([("📋 Открыть задачи", f"webapp:{web_url}")])
     return "\n".join(lines), buttons
+
+
+# --- the evening wrap-up ----------------------------------------------------
+
+EVENING_LISTED = 8
+
+
+def evening(tasks: list[Task], web_url: str = "") -> tuple[str, Buttons]:
+    """What's left of today, with one button to move it all to tomorrow."""
+    lines = [f"🌙 На сегодня осталось {len(tasks)}:"]
+    lines += [f"• {esc(task.text)}" for task in tasks[:EVENING_LISTED]]
+    if len(tasks) > EVENING_LISTED:
+        lines.append(f"…и ещё {len(tasks) - EVENING_LISTED}")
+    buttons: Buttons = [[("➡️ Всё на завтра", "ev:0:all")]]
+    if web_url:
+        buttons.append([("📋 Открыть задачи", f"webapp:{web_url}")])
+    return "\n".join(lines), buttons
+
+
+def moved_to_tomorrow(count: int) -> str:
+    return f"➡️ Перенёс на завтра: {count}" if count else "Переносить уже нечего."
+
+
+# --- time zones and the error journal ---------------------------------------
+
+TZ_UNKNOWN = "Не знаю такого пояса. Например: /tz Europe/Berlin"
+
+
+def tz_view(tz: ZoneInfo, now: int, changed: bool = False) -> str:
+    clock = show(now, tz, now).removeprefix("сегодня в ")
+    if changed:
+        return f"🌍 Часовой пояс: {esc(tz.key)}, у тебя сейчас {clock}."
+    return (
+        f"🌍 Твой часовой пояс: {esc(tz.key)}, у тебя сейчас {clock}.\n"
+        "Сменить: /tz Europe/Berlin (название пояса — как в списке IANA, например Asia/Tbilisi)."
+    )
+
+
+def errors_view(rows: list[dict], tz: ZoneInfo, now: int) -> str:
+    """/errors for the admin: the latest first."""
+    if not rows:
+        return "Ошибок не было."
+    lines = [
+        f"🕐 {show(r['at'], tz, now)} · {esc(r['source'].removeprefix('reminders.'))} — {esc(r['summary'])}" for r in rows
+    ]
+    return "\n".join(lines)
+
+
+def errors_notice(count: int) -> str:
+    return f"⚠️ Ошибок за сутки: {count} — /errors"

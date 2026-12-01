@@ -23,7 +23,7 @@ log = logging.getLogger("reminders.parse")
 MAX_INPUT_CHARS = 500
 MAX_TEXT_CHARS = 300
 # More tasks from one message than this are left out.
-MAX_OTHERS = 5
+MAX_OTHERS = 20
 MAX_AHEAD = datetime.timedelta(days=5 * 365)
 # "в 10" said at 10:00:30 is not in the past yet.
 PAST_GRACE_SECONDS = 120
@@ -64,7 +64,13 @@ monthly и 3, «через день» — daily и 2; обычно 1.
 отчёт»), все поля выше — только про первое, а остальные дела — тут, каждое отдельной полной \
 формой (text, due, repeat, every, weekdays, remind_before, assignee, list, someday, important), \
 заполненной по тем же правилам. Одно дело с подробностями («купить молоко, хлеб и сыр») — это \
-одно дело, others пустой.
+одно дело, others пустой, если только это не пункты перечня (ниже).
+- Перечни: если в запросе есть строка «Перечни», это списки, где каждый пункт — отдельное дело \
+без времени (например, покупки). Если сообщение про такой список и в нём несколько пунктов \
+(«купить молоко, хлеб и сыр», «в покупки: яйца, масло»), каждый пункт — отдельное дело: первый в \
+основных полях, остальные в others; text — только сам пункт («молоко», «хлеб»), due — null, \
+list — этот перечень. Если у покупки есть настоящее время или срок («купить подарок до пятницы»), \
+это обычное дело со своим due.
 - important: true, если человек подчёркивает важность или срочность («важно», «срочно», \
 «обязательно», «не забыть ни в коем случае»); иначе false. Эти слова в text не пиши.
 
@@ -181,16 +187,19 @@ class Parser:
 
     async def parse(
         self, message: str, tz: ZoneInfo, now: int, task_for_when: str | None = None, people: list[str] | None = None,
-        lists: list[str] | None = None,
+        lists: list[str] | None = None, quick_lists: list[str] | None = None,
     ) -> Result:
         """A new task from a message, or — with task_for_when — only the time
         for an existing one ("когда напомнить?" -> "в пятницу вечером").
-        people: the others a task can be for, by name."""
+        people: the others a task can be for, by name. quick_lists: the lists
+        (of `lists`) whose items are just things to tick, each a task of its own."""
         parts = [now_line(now, tz)]
         if people and not task_for_when:
             parts.append("Люди, кому можно поручить: " + ", ".join(people) + ".")
         if lists and not task_for_when:
             parts.append("Списки: " + ", ".join(lists) + ".")
+        if quick_lists and not task_for_when:
+            parts.append("Перечни (каждый пункт — отдельное дело без времени): " + ", ".join(quick_lists) + ".")
         if task_for_when:
             parts.append(WHEN_HINT.format(task=task_for_when))
         parts.append(f"<message>{message[:MAX_INPUT_CHARS]}</message>")
@@ -198,7 +207,7 @@ class Parser:
             response = await self.api.messages.parse(
                 model=self.model,
                 # The answer is a few dozen tokens a task (up to 1 + MAX_OTHERS); the rest is room for thinking.
-                max_tokens=2048,
+                max_tokens=4096,
                 system=SYSTEM,
                 messages=[{"role": "user", "content": "\n".join(parts)}],
                 output_config={"effort": "low"},

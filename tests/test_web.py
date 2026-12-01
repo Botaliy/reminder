@@ -172,6 +172,33 @@ def test_edit_done_and_undo(store, settings):
     run(store, settings, scenario)
 
 
+def test_done_today_in_the_open_list(store, settings):
+    yesterday = store.add(ME, ME, "вчерашнее", None, NOW)
+    store.finish(yesterday.id, DONE, ts("2026-11-29 23:30"), by=ME)
+    early = store.add(ME, ME, "с утра", None, NOW)
+    store.finish(early.id, DONE, ts("2026-11-30 00:10"), by=ME)
+    dropped = store.add(ME, ME, "передумал", None, NOW)
+    store.finish(dropped.id, CANCELLED, NOW, by=ME)
+    hers = store.add(ME, WIFE, "её", None, NOW)
+    store.finish(hers.id, DONE, NOW, by=WIFE)
+    daily = store.add(ME, ME, "таблетки", ts("2026-11-30 09:00"), NOW, repeat="daily")
+    once = store.add(ME, ME, "позвонить", None, NOW)
+
+    async def scenario(client, ctx):
+        async def done_today() -> int:
+            return (await (await client.get("/api/tasks", headers=tma(ME))).json())["done_today"]
+
+        assert await done_today() == 1
+        await client.post(f"/api/tasks/{daily.id}/done", json={}, headers=tma(ME))
+        await client.post(f"/api/tasks/{once.id}/done", json={}, headers=tma(ME))
+        assert await done_today() == 3  # the done copy of the repeating one counts
+        await client.post(f"/api/tasks/{once.id}/reopen", json={}, headers=tma(ME))
+        assert await done_today() == 2
+        assert "done_today" not in await (await client.get("/api/tasks?status=done", headers=tma(ME))).json()
+
+    run(store, settings, scenario)
+
+
 def test_someone_elses_task(store, settings):
     task = store.add(ME, ME, "секрет", None, NOW)
 

@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS lists (
     owner_id   INTEGER NOT NULL,
     name       TEXT    NOT NULL,
     created_at INTEGER NOT NULL,
+    quick      INTEGER NOT NULL DEFAULT 0,  -- a «перечень»: things to tick, no time, no "when?"
     UNIQUE (owner_id, name COLLATE NOCASE)
 );
 -- Who else a list is shared with: they see its tasks and can tick them off.
@@ -106,7 +107,9 @@ CREATE TABLE IF NOT EXISTS user_settings (
     quiet_end   INTEGER,
     digest_hour INTEGER,
     review_hour INTEGER,
-    channel     TEXT
+    channel     TEXT,
+    evening_hour INTEGER,
+    tz          TEXT                        -- an IANA zone name ("Asia/Tbilisi")
 );
 
 -- The secret address of each person's calendar feed (app.calendar).
@@ -124,11 +127,22 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
     created_at INTEGER NOT NULL
 );
 
--- Whose morning digest went out which day.
+-- Whose morning digest went out which day; other once-a-day or once-a-week
+-- messages by a prefixed key ("review-2026-W48", "evening-…", "errors-…").
 CREATE TABLE IF NOT EXISTS digests (
     user_id INTEGER NOT NULL,
     day     TEXT    NOT NULL,
     PRIMARY KEY (user_id, day)
+);
+
+-- What went wrong (app.errors): the newest ones, for /errors.
+CREATE TABLE IF NOT EXISTS errors (
+    id      INTEGER PRIMARY KEY,
+    at      INTEGER NOT NULL,
+    source  TEXT    NOT NULL,                -- the logger's name
+    summary TEXT    NOT NULL,
+    detail  TEXT    NOT NULL DEFAULT '',     -- the traceback
+    told    INTEGER NOT NULL DEFAULT 0       -- the admin got a notice that counted it
 );
 """
 
@@ -148,12 +162,17 @@ MIGRATIONS = [
     ("tasks", "done_by", "INTEGER"),
     ("tasks", "remind_before", "INTEGER NOT NULL DEFAULT 0"),
     ("tasks", "repeat_mask", "INTEGER NOT NULL DEFAULT 0"),
+    ("lists", "quick", "INTEGER NOT NULL DEFAULT 0"),
+    ("user_settings", "evening_hour", "INTEGER"),
+    ("user_settings", "tz", "TEXT"),
 ]
 MAX_NOTES = 4000
 MAX_CHECKLIST = 50
 MAX_ITEM = 200
 # Everyone starts with these; more can be added from the bot or the app.
 DEFAULT_LISTS = ("Работа", "Дом", "Покупки", "Личное")
+# A list by this name starts as a «перечень» (quick: no time, no "when?").
+QUICK_BY_DEFAULT = "покупки"
 MAX_LISTS = 30
 MAX_LIST_NAME = 40
 # The weekly review also brings up timed tasks this long overdue.
@@ -164,6 +183,14 @@ LOGIN_SECONDS = 10 * 60
 SESSION_SECONDS = 180 * 24 * 3600
 # Pending logins are created without signing in: a cap, so nobody can fill the table.
 MAX_PENDING_LOGINS = 100
+# The error journal keeps this many; a row's text is cut to these lengths.
+KEEP_ERRORS = 200
+MAX_ERROR_SUMMARY = 300
+MAX_ERROR_DETAIL = 4000
+
+
+# A WHERE part: the task isn't in a quick list («перечень»).
+NOT_QUICK = "(list_id IS NULL OR list_id NOT IN (SELECT id FROM lists WHERE quick = 1))"
 
 
 def _hash(token: str) -> str:
@@ -247,6 +274,9 @@ class Store:
             columns = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
             if column not in columns:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+                if (table, column) == ("lists", "quick"):
+                    # Shopping lists that existed before quick lists did become ones.
+                    self.db.execute("UPDATE lists SET quick = 1 WHERE fold(name) = ?", (QUICK_BY_DEFAULT,))
 
     @staticmethod
     def _task(row: sqlite3.Row) -> Task:
@@ -384,6 +414,13 @@ class Store:
             (*args, DONE, limit, offset),
         )
         return [self._task(r) for r in rows]
+
+    def done_since(self, user_id: int, since: int) -> int:
+        """How many of someone's tasks were done since then; each done time of a repeating one counts."""
+        row = self.db.execute(
+            "SELECT COUNT(*) FROM tasks WHERE assignee_id = ? AND status = ? AND done_at >= ?", (user_id, DONE, since),
+        ).fetchone()
+        return row[0]
 
     def open_shared(self, user_id: int) -> list[Task]:
         """Other people's open tasks in lists shared with me (or that I share)."""
@@ -537,12 +574,33 @@ class Store:
         return cur.rowcount > 0
 
     def to_review(self, user_id: int, now: int) -> list[Task]:
-        """For the weekly review: the inbox first, then long-overdue, then "когда-нибудь"."""
+        """For the weekly review: the inbox first, then long-overdue, then "когда-нибудь".
+        Items of quick lists aren't the inbox: they're ticked off, not sorted."""
         rows = self.db.execute(
-            """SELECT * FROM tasks WHERE assignee_id = ? AND status = ?
+            f"""SELECT * FROM tasks WHERE assignee_id = ? AND status = ? AND {NOT_QUICK}
                    AND (due_at IS NULL OR (due_at < ? AND repeat IS NULL))
                ORDER BY CASE WHEN due_at IS NOT NULL THEN 1 WHEN someday THEN 2 ELSE 0 END, created_at, id""",
             (user_id, OPEN, now - STALE_SECONDS),
+        )
+        return [self._task(r) for r in rows]
+
+    def left_today(self, user_id: int, now: int, today: str) -> list[Task]:
+        """For the evening wrap-up: one-off tasks whose time has passed, and
+        ones planned for today or before, still open. Repeating ones come back
+        by themselves, quick lists' items aren't for a day."""
+        rows = self.db.execute(
+            f"""SELECT * FROM tasks WHERE assignee_id = ? AND status = ? AND repeat IS NULL AND {NOT_QUICK}
+                   AND ((due_at IS NOT NULL AND due_at < ?) OR (due_at IS NULL AND planned_on <= ?))
+               ORDER BY due_at IS NULL, due_at, id""",
+            (user_id, OPEN, now, today),
+        )
+        return [self._task(r) for r in rows]
+
+    def copies_of(self, task_id: int) -> list[Task]:
+        """The done times of a repeating task, the latest occurrence first."""
+        rows = self.db.execute(
+            "SELECT * FROM tasks WHERE copy_of = ? AND status = ? AND due_at IS NOT NULL ORDER BY due_at DESC, id DESC",
+            (task_id, DONE),
         )
         return [self._task(r) for r in rows]
 
@@ -553,11 +611,15 @@ class Store:
         ones shared with them: {id, name, owner_id, members}."""
         if not self.db.execute("SELECT 1 FROM lists WHERE owner_id = ? LIMIT 1", (user_id,)).fetchone():
             for name in DEFAULT_LISTS:
-                self.db.execute("INSERT OR IGNORE INTO lists (owner_id, name, created_at) VALUES (?, ?, ?)", (user_id, name, now))
+                self.db.execute(
+                    "INSERT OR IGNORE INTO lists (owner_id, name, created_at, quick) VALUES (?, ?, ?, ?)",
+                    (user_id, name, now, int(name.casefold() == QUICK_BY_DEFAULT)),
+                )
         rows = self.db.execute(
-            """SELECT id, name, owner_id FROM lists WHERE owner_id = ?
+            """SELECT id, name, owner_id, quick FROM lists WHERE owner_id = ?
                UNION ALL
-               SELECT l.id, l.name, l.owner_id FROM lists l JOIN list_members m ON m.list_id = l.id WHERE m.user_id = ?""",
+               SELECT l.id, l.name, l.owner_id, l.quick FROM lists l JOIN list_members m ON m.list_id = l.id
+               WHERE m.user_id = ?""",
             (user_id, user_id),
         ).fetchall()
         members: dict[int, list[int]] = {}
@@ -569,7 +631,15 @@ class Store:
                 members.setdefault(list_id, []).append(member)
         own = sorted((r for r in rows if r["owner_id"] == user_id), key=lambda r: r["id"])
         shared = sorted((r for r in rows if r["owner_id"] != user_id), key=lambda r: r["id"])
-        return [{**dict(r), "members": members.get(r["id"], [])} for r in own + shared]
+        return [{**dict(r), "quick": bool(r["quick"]), "members": members.get(r["id"], [])} for r in own + shared]
+
+    def set_list_quick(self, list_id: int, by: int, on: bool) -> bool:
+        """Only the owner makes a list a «перечень» or an ordinary one again."""
+        cur = self.db.execute("UPDATE lists SET quick = ? WHERE id = ? AND owner_id = ?", (int(on), list_id, by))
+        return cur.rowcount > 0
+
+    def quick_list_ids(self) -> set[int]:
+        return {row[0] for row in self.db.execute("SELECT id FROM lists WHERE quick = 1")}
 
     def shared_list_ids(self, user_id: int) -> set[int]:
         """Lists with more than one person in them, that this person is in."""
@@ -613,7 +683,7 @@ class Store:
         if not name or len(own) >= MAX_LISTS:
             return None
         cur = self.db.execute("INSERT INTO lists (owner_id, name, created_at) VALUES (?, ?, ?)", (user_id, name, now))
-        return {"id": cur.lastrowid, "name": name, "owner_id": user_id, "members": []}
+        return {"id": cur.lastrowid, "name": name, "owner_id": user_id, "quick": False, "members": []}
 
     def list_name(self, list_id: int | None) -> str | None:
         if list_id is None:
@@ -734,24 +804,28 @@ class Store:
         self.db.execute("UPDATE tasks SET asker_told = 1 WHERE id = ?", (task_id,))
 
     def cleanup(self, now: int, today: str) -> None:
-        """Once a day: expired sessions and login codes, old digest marks and AI counters."""
+        """Once a day: expired sessions and login codes, old digest marks and AI
+        counters, all but the newest errors."""
         self.db.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
         self.db.execute("DELETE FROM logins WHERE expires_at <= ?", (now,))
         cutoff = (datetime.date.fromisoformat(today) - datetime.timedelta(days=60)).isoformat()
         year, week, _ = datetime.date.fromisoformat(cutoff).isocalendar()
+        # A mark is a date, a prefixed date ("evening-2026-11-30") or a week ("review-2026-W48").
         self.db.execute(
-            "DELETE FROM digests WHERE (day NOT LIKE 'review-%' AND day < ?) OR (day LIKE 'review-%' AND day < ?)",
-            (cutoff, f"review-{year}-W{week:02d}"),
+            """DELETE FROM digests WHERE (day LIKE 'review-%' AND day < ?)
+                   OR (day NOT LIKE 'review-%' AND substr(day, -10) < ?)""",
+            (f"review-{year}-W{week:02d}", cutoff),
         )
         self.db.execute("DELETE FROM ai_usage WHERE day < ?", (cutoff,))
         self.db.execute("DELETE FROM voice_usage WHERE day < ?", (cutoff,))
+        self.db.execute("DELETE FROM errors WHERE id NOT IN (SELECT id FROM errors ORDER BY id DESC LIMIT ?)", (KEEP_ERRORS,))
 
     def user_settings(self, user_id: int) -> dict:
         row = self.db.execute("SELECT * FROM user_settings WHERE user_id = ?", (user_id,)).fetchone()
         return dict(row) if row else {}
 
     def set_user_settings(self, user_id: int, **fields: object) -> None:
-        allowed = {"quiet_start", "quiet_end", "digest_hour", "review_hour", "channel"}
+        allowed = {"quiet_start", "quiet_end", "digest_hour", "review_hour", "channel", "evening_hour", "tz"}
         assert fields and set(fields) <= allowed
         self.db.execute("INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)", (user_id,))
         sets = ", ".join(f"{k} = ?" for k in fields)
@@ -805,3 +879,27 @@ class Store:
                    output_tokens = output_tokens + excluded.output_tokens""",
             (user_id, day, input_tokens, output_tokens),
         )
+
+    # --- the error journal ------------------------------------------------
+
+    def add_error(self, at: int, source: str, summary: str, detail: str = "") -> None:
+        """The traceback's end is kept: that's where it broke."""
+        self.db.execute(
+            "INSERT INTO errors (at, source, summary, detail) VALUES (?, ?, ?, ?)",
+            (at, source, summary[:MAX_ERROR_SUMMARY], detail[-MAX_ERROR_DETAIL:]),
+        )
+
+    def latest_errors(self, limit: int) -> list[dict]:
+        rows = self.db.execute("SELECT id, at, source, summary, detail FROM errors ORDER BY id DESC LIMIT ?", (limit,))
+        return [dict(r) for r in rows]
+
+    def errors_since(self, since: int) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM errors WHERE at >= ?", (since,)).fetchone()[0]
+
+    def untold_errors(self) -> tuple[int, int]:
+        """(how many, the newest id) of the errors no notice has counted yet."""
+        row = self.db.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM errors WHERE told = 0").fetchone()
+        return row[0], row[1]
+
+    def errors_told(self, up_to_id: int) -> None:
+        self.db.execute("UPDATE errors SET told = 1 WHERE id <= ? AND told = 0", (up_to_id,))

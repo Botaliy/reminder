@@ -103,7 +103,10 @@ def parsed(
 
 @pytest.fixture
 def settings():
-    return Settings(bot_token="t", anthropic_api_key="k", users=f"{ME}:Я,{WIFE}:Лена", timezone="Europe/Berlin", digest_hour=-1, review_hour=-1)
+    return Settings(
+        bot_token="t", anthropic_api_key="k", users=f"{ME}:Я,{WIFE}:Лена", timezone="Europe/Berlin", digest_hour=-1, review_hour=-1,
+        evening_hour=-1,
+    )
 
 
 @pytest.fixture

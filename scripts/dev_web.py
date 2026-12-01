@@ -57,6 +57,8 @@ async def main() -> None:
     store.add(ME, ME, "Записаться к стоматологу", at_hour(now, tz, 9, days=4), now)
     shop, home = (next(lst["id"] for lst in store.lists_of(ME, now) if lst["name"] == n) for n in ("Покупки", "Дом"))
     store.add(ME, ME, "Купить фильтр для воды", None, now, list_id=shop)
+    for item in ("Молоко", "Хлеб"):
+        store.add(ME, ME, item, None, now, list_id=shop)
     store.add(ME, ME, "Научиться играть на гитаре", None, now, someday=True)
     store.add(ME, ME, "Починить кран", at_hour(now, tz, 18, days=2), now, list_id=home)
     store.share_list(shop, ME, WIFE)
@@ -67,6 +69,10 @@ async def main() -> None:
         checklist='[{"text": "паспорта", "done": true}, {"text": "зарядки", "done": false}, {"text": "аптечка", "done": false}]',
     )
     store.add(ME, ME, "Вынести мусор", at_hour(now, tz, 9, days=7), now, repeat="weekly")
+    # Done three mornings in a row: a streak of 3.
+    exercise = store.add(ME, ME, "Зарядка", at_hour(now, tz, 8, days=-3), now - 4 * 86400, repeat="daily")
+    for days in (-3, -2, -1):
+        store.advance(exercise.id, at_hour(now, tz, 8, days=days + 1), at_hour(now, tz, 8, days=days) + 600)
     store.add(ME, WIFE, "Забрать посылку", at_hour(now, tz, 18, days=1), now)
     store.add(WIFE, ME, "Купить молоко", at_hour(now, tz, 20), now)
     done = store.add(ME, ME, "Вынести мусор", None, now - 7200)
