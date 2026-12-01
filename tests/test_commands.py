@@ -14,7 +14,7 @@ from tests.test_web import NOW, tma
 
 
 def plan(answer, *actions):
-    return Plan(answer=answer, actions=[Action(**{"due": None, "list": None, **a}) for a in actions])
+    return Plan(answer=answer, actions=[Action(**{"due": None, "list": None, "text": None, **a}) for a in actions])
 
 
 def make_bot(store, settings, *replies):

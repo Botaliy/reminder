@@ -11,6 +11,7 @@ import datetime
 from zoneinfo import ZoneInfo
 
 from app.db import Task
+from app.times import mask_days
 
 RRULES = {
     "daily": "FREQ=DAILY",
@@ -19,6 +20,7 @@ RRULES = {
     "monthly": "FREQ=MONTHLY",
     "yearly": "FREQ=YEARLY",
 }
+BYDAY = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
 
 
 def escape(text: str) -> str:
@@ -56,7 +58,9 @@ def event(task: Task, host: str, now: int, web_url: str) -> list[str] | None:
         lines += [f"DTSTART:{utc(task.due_at)}", "DURATION:PT15M"]
         if task.repeat in RRULES:
             rule = RRULES[task.repeat]
-            if task.repeat_every > 1:
+            if task.repeat == "weekly" and task.repeat_mask:
+                rule += ";BYDAY=" + ",".join(BYDAY[d] for d in mask_days(task.repeat_mask))
+            elif task.repeat_every > 1:
                 rule += f";INTERVAL={task.repeat_every}"
             if task.repeat == "monthly" and task.repeat_day:
                 rule += f";BYMONTHDAY={task.repeat_day}"

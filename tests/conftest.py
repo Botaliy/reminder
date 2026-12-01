@@ -6,7 +6,7 @@ import pytest
 
 from app.config import Settings
 from app.db import Store
-from app.parse import Parsed
+from app.parse import Item, Parsed
 
 TZ = ZoneInfo("Europe/Berlin")
 ME, WIFE, STRANGER = 111, 222, 999
@@ -78,14 +78,26 @@ class FakeMessages:
         )
 
 
+def item(
+    text: str, due: str | None, repeat: str | None = None, assignee: str | None = None, list: str | None = None,
+    someday: bool = False, important: bool = False, every: int = 1, weekdays: list[int] | None = None,
+    remind_before: int = 0,
+) -> Item:
+    return Item(  # type: ignore[arg-type]
+        text=text, due=due, repeat=repeat, assignee=assignee, list=list, someday=someday, important=important,
+        every=every, weekdays=weekdays or [], remind_before=remind_before,
+    )
+
+
 def parsed(
     is_task: bool, text: str, due: str | None, repeat: str | None = None, assignee: str | None = None,
     list: str | None = None, someday: bool = False, important: bool = False, command: bool = False,
-    others: list[str] | None = None, every: int = 1,
+    others: list[Item] | None = None, every: int = 1, weekdays: list[int] | None = None, remind_before: int = 0,
 ) -> Parsed:
     return Parsed(  # type: ignore[arg-type]
         is_task=is_task, text=text, due=due, repeat=repeat, assignee=assignee, list=list, someday=someday,
-        important=important, command=command, others=others or [], every=every,
+        important=important, command=command, others=others or [], every=every, weekdays=weekdays or [],
+        remind_before=remind_before,
     )
 
 

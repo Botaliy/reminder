@@ -37,18 +37,32 @@ from app.actions import (
     created,
     list_id,
     plan_for,
+    postpone_tomorrow,
     read_message,
     retimed,
+    snooze_task,
     tell,
 )
 from app.calendar import feed
 from app.config import Settings
-from app.db import CANCELLED, DONE, MAX_CHECKLIST, MAX_ITEM, MAX_NOTES, OPEN, REPEATS, Store, Task
-from app.parse import MAX_TEXT_CHARS, ParseError, Parser
+from app.db import (
+    CANCELLED,
+    DONE,
+    MAX_CHECKLIST,
+    MAX_ITEM,
+    MAX_NOTES,
+    MAX_REMIND_BEFORE,
+    OPEN,
+    REPEATS,
+    Store,
+    Task,
+    repeat_fields,
+)
+from app.parse import MAX_TEXT_CHARS, ParseError, Parser, Result
 from app.prefs import CHANNELS, prefs_of
 from app.push import Push, endpoint_ok, keys_ok
 from app.telegram import Telegram
-from app.times import after_quiet_hours
+from app.times import after_quiet_hours, mask_days, mask_of
 
 log = logging.getLogger("reminders.web")
 
@@ -57,6 +71,8 @@ COOKIE = "reminders_session"
 MAX_INIT_DATA_AGE = 24 * 3600
 MAX_AHEAD_SECONDS = 5 * 365 * 24 * 3600
 MAX_SNOOZE_MINUTES = 24 * 60
+# The "Сделано" tab loads this many at a time.
+DONE_PAGE = 50
 # Login codes per address in LOGIN_WINDOW: the endpoint needs no login, and
 # the table of pending codes is capped, so one client mustn't fill it.
 LOGINS_PER_ADDRESS = 10
@@ -101,6 +117,7 @@ def task_json(task: Task, list_names: dict[int, str] | None = None) -> dict:
         "someday": bool(task.someday), "planned_on": task.planned_on, "important": bool(task.important),
         "notes": task.notes, "checklist": task.items(), "is_copy": task.copy_of is not None,
         "repeat_every": task.repeat_every, "done_by": task.done_by,
+        "remind_before": task.remind_before, "next_at": task.next_at, "repeat_days": mask_days(task.repeat_mask),
         "id": task.id, "text": task.text, "due_at": task.due_at, "status": task.status,
         "nags": task.nags, "created_at": task.created_at, "done_at": task.done_at,
         "repeat": task.repeat, "owner_id": task.owner_id, "assignee_id": task.assignee_id,
@@ -264,6 +281,15 @@ def build_app(
     def valid_repeat(value: object) -> bool:
         return value is None or value in REPEATS
 
+    def valid_before(value: object) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_REMIND_BEFORE
+
+    def valid_days(value: object) -> bool:
+        """[1, 3]: distinct weekdays, 0 = Monday."""
+        return isinstance(value, list) and all(
+            isinstance(d, int) and not isinstance(d, bool) and 0 <= d <= 6 for d in value
+        ) and len(set(value)) == len(value)
+
     def valid_person(value: object) -> bool:
         return isinstance(value, int) and not isinstance(value, bool) and value in settings.allowed
 
@@ -310,7 +336,13 @@ def build_app(
         if query:
             tasks = store.search(user_id, query[:100])
         elif request.query.get("status") == DONE:
-            tasks = store.done_for(user_id)
+            offset = request.query.get("offset", "")
+            # One more than a page: whether there's more to load.
+            tasks = store.done_for(user_id, DONE_PAGE + 1, int(offset) if offset.isdigit() else 0)
+            names = store.list_names()
+            return web.json_response({
+                "tasks": [task_json(t, names) for t in tasks[:DONE_PAGE]], "now": now(), "more": len(tasks) > DONE_PAGE,
+            })
         else:
             tasks = store.open_for(user_id) + store.open_asked_by(user_id) + store.open_shared(user_id)
         names = store.list_names()
@@ -327,10 +359,16 @@ def build_app(
         if not valid_repeat(repeat) or not valid_person(for_whom):
             return error(400, "Непонятно, кому или как повторять")
         in_list, someday, important = data.get("list_id"), data.get("someday") is True, data.get("important") is True
-        others: list[str] = []
+        others: list[Result] = []
         every = data.get("repeat_every", 1)
         if not valid_every(every):
             return error(400, "Непонятно, как часто повторять")
+        before, days = data.get("remind_before", 0), data.get("repeat_days", [])
+        if not valid_before(before):
+            return error(400, "Непонятно, за сколько напомнить")
+        if not valid_days(days):
+            return error(400, "Непонятно, по каким дням повторять")
+        mask = mask_of(days)
         if in_list is not None and not store.list_of(user_id, in_list):
             return error(400, "Нет такого списка")
         if "due_at" in data:
@@ -358,30 +396,24 @@ def build_app(
             if not result.is_task:
                 return error(422, "Не понял, что напомнить")
             text, due_at, repeat, every = result.text, result.due_at, result.repeat, result.every
+            before, mask = result.remind_before, result.repeat_mask
             for_whom = assignee_id(settings, user_id, result.assignee)
             in_list, someday = list_id(store, user_id, result.list_name, settings.allowed), result.someday
             important = important or result.important
             others = result.others
         task = store.add(
             user_id, for_whom, text, due_at, now(), repeat if due_at is not None else None, in_list, someday, important,
-            every,
+            every, before, mask,
         )
         await created(tg, settings, task, now(), store)
-        # "купить молоко, в 6 позвонить маме": the others too, each read on its own.
+        # "купить молоко, в 6 позвонить маме": the others came in the same answer.
         more = []
-        for phrase in others:
-            try:
-                extra = await read_message(store, parser, settings, user_id, phrase, now())
-            except (LimitReached, ParseError):
-                extra_task = store.add(user_id, user_id, phrase, None, now())
-            else:
-                if not extra.is_task:
-                    continue
-                extra_task = store.add(
-                    user_id, assignee_id(settings, user_id, extra.assignee), extra.text, extra.due_at, now(), extra.repeat,
-                    list_id(store, user_id, extra.list_name, settings.allowed), extra.someday, extra.important,
-                    extra.every,
-                )
+        for extra in others:
+            extra_task = store.add(
+                user_id, assignee_id(settings, user_id, extra.assignee), extra.text, extra.due_at, now(), extra.repeat,
+                list_id(store, user_id, extra.list_name, settings.allowed), extra.someday, extra.important,
+                extra.every, extra.remind_before, extra.repeat_mask,
+            )
             await created(tg, settings, extra_task, now(), store)
             more.append(tj(extra_task))
         return web.json_response({"task": tj(task), "more": more}, status=201)
@@ -403,6 +435,12 @@ def build_app(
         every = data.get("repeat_every", task.repeat_every)
         if not valid_every(every):
             return error(400, "Непонятно, как часто повторять")
+        days = data.get("repeat_days", mask_days(task.repeat_mask))
+        if not valid_days(days):
+            return error(400, "Непонятно, по каким дням повторять")
+        before = data.get("remind_before", task.remind_before)
+        if not valid_before(before):
+            return error(400, "Непонятно, за сколько напомнить")
         assignee = data.get("assignee_id", task.assignee_id)
         if not valid_person(assignee):
             return error(400, "Нет такого человека")
@@ -434,12 +472,14 @@ def build_app(
         if text != task.text:
             store.set_text(task.id, text)
         if due_at != task.due_at:
-            store.set_due(task.id, due_at)
+            store.set_due(task.id, due_at, now())
             await retimed(store, tg, settings, task, request[USER], now())
+        if "remind_before" in data:
+            store.set_remind_before(task.id, before, now())
         # A repeat needs a time to repeat from.
         repeat = repeat if due_at is not None else None
-        if repeat != task.repeat or (repeat and every != task.repeat_every):
-            store.set_repeat(task.id, repeat, every)
+        if (repeat, *repeat_fields(repeat, every, mask_of(days))) != (task.repeat, task.repeat_every, task.repeat_mask):
+            store.set_repeat(task.id, repeat, every, mask_of(days))
         if plain:
             store.set_fields(task.id, **plain)
         if in_list != task.list_id:
@@ -447,25 +487,35 @@ def build_app(
         if due_at is None and someday != bool(task.someday):
             store.set_someday(task.id, someday)
         if assignee != task.assignee_id:
-            store.set_assignee(task.id, assignee)
+            store.set_assignee(task.id, assignee, now())
             moved = store.get(task.id)
             if moved:
                 await created(tg, settings, moved, now())
         return web.json_response({"task": tj(store.get(task.id))})
 
     async def finish(request: web.Request, status: str) -> web.Response:
+        """undo_id: what /reopen takes to undo it (for a repeating task that's
+        done, the done copy; otherwise the task)."""
         task = own_task(request)
+        closed = None
         if task.status == OPEN:
-            await close_task(store, tg, settings, task, status, now(), by=request[USER])
-        return web.json_response({"task": tj(store.get(task.id))})
+            closed = await close_task(store, tg, settings, task, status, now(), by=request[USER])
+        return web.json_response({"task": tj(store.get(task.id)), "undo_id": closed.undo_id if closed else task.id})
 
     async def snooze(request: web.Request) -> web.Response:
-        """From the push notification's "+15 мин"."""
+        """{"minutes": 15} (the push notification's "+15 мин") or {"tomorrow": true}."""
         task, data = own_task(request), await body(request)
-        minutes = data.get("minutes")
-        if not isinstance(minutes, int) or isinstance(minutes, bool) or not 0 < minutes <= MAX_SNOOZE_MINUTES:
+        minutes, tomorrow = data.get("minutes"), data.get("tomorrow") is True
+        if not tomorrow and (
+            not isinstance(minutes, int) or isinstance(minutes, bool) or not 0 < minutes <= MAX_SNOOZE_MINUTES
+        ):
             return error(400, "Непонятно, на сколько отложить")
-        store.snooze(task.id, now() + minutes * 60)
+        if task.status != OPEN:
+            return error(409, "Задача уже закрыта")
+        if tomorrow:
+            await postpone_tomorrow(store, tg, settings, task, request[USER], now())
+        else:
+            await snooze_task(store, tg, settings, task, minutes, now())
         return web.json_response({"task": tj(store.get(task.id))})
 
     # --- push -------------------------------------------------------------
@@ -509,6 +559,12 @@ def build_app(
         # Its time has passed: the reminders pick up in half an hour (not at night).
         p = prefs_of(store, settings, task.assignee_id)
         nag_at = after_quiet_hours(current + 1800, settings.tz, p.quiet_start, p.quiet_end)
+        if task.copy_of is not None:
+            # A done time of a repeating task: the task itself goes back to it.
+            original = store.undo_advance(task.id, current, nag_at)
+            if original is None:
+                return error(409, "Эту отметку уже не вернуть")
+            return web.json_response({"task": tj(store.get(original))})
         store.reopen(task.id, current, nag_at)
         return web.json_response({"task": tj(store.get(task.id))})
 

@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from app.db import Task
 from app.prefs import CHANNEL_LABELS, Prefs
 from app.telegram import Buttons, esc
-from app.times import REPEAT_LABELS, quick_picks, repeat_label, show
+from app.times import REPEAT_LABELS, before_label, quick_picks, repeat_label, show
 
 HELP = (
     "Напиши, что и когда напомнить, обычными словами:\n"
@@ -16,9 +16,11 @@ HELP = (
     "• <i>через 20 минут выключить духовку</i>\n"
     "• <i>в пятницу вечером оплатить интернет</i>\n"
     "• <i>каждый понедельник в 9 вынести мусор</i>\n"
-    "• <i>напомни Лене в 18 забрать посылку</i>\n\n"
+    "• <i>напомни Лене в 18 забрать посылку</i>\n"
+    "• <i>встреча в 15:00, напомни за час</i>\n"
+    "• <i>по вторникам и четвергам в 19 бассейн</i>\n\n"
     "В нужное время придёт напоминание и будет повторяться, пока не нажмёшь «✅ Готово».\n\n"
-    "Чтобы перенести, ответь на сообщение о задаче: <i>через 2 часа</i>, <i>в субботу</i>.\n"
+    "Чтобы перенести или переименовать, ответь на сообщение о задаче: <i>через 2 часа</i> или <i>переименуй в …</i>\n"
     "Можно и про много задач сразу: <i>перенеси всё рабочее на понедельник</i>, <i>что у меня завтра?</i>\n\n"
     "/list — все задачи по разделам\n"
     "/review — разобрать входящие и «когда-нибудь» (бот сам предложит в воскресенье)\n"
@@ -43,7 +45,6 @@ def heard(text: str) -> str:
 AI_DOWN = "ИИ сейчас не отвечает, попробуй через минуту."
 AI_DOWN_SAVED = "🤖 ИИ сейчас не отвечает — записал как есть."
 LIMIT_SAVED = "🤖 Лимит разборов на сегодня исчерпан — записал как есть."
-NO_TIME_HEARD = "Не понял время. Например: <i>завтра в 10</i>, <i>через 2 часа</i>, <i>в пятницу вечером</i>."
 def login_question(code: str) -> str:
     """The page shows the same 4 characters: a login link someone else sent won't match."""
     return (
@@ -77,28 +78,50 @@ def _tag(list_name: str | None) -> str:
 
 
 def _repeat(task: Task) -> str:
-    return f" 🔁 <i>{repeat_label(task.repeat, task.repeat_every)}</i>" if task.repeat in REPEAT_LABELS else ""
+    if task.repeat not in REPEAT_LABELS:
+        return ""
+    return f" 🔁 <i>{repeat_label(task.repeat, task.repeat_every, task.repeat_mask)}</i>"
+
+
+def _before(task: Task) -> str:
+    return f" <i>· напомню {before_label(task.remind_before)}</i>" if task.remind_before and task.due_at is not None else ""
+
+
+def _early(task: Task, now: int) -> bool:
+    """The reminder ahead of the time itself ("напомни за час")."""
+    return task.due_at is not None and now < task.due_at
+
+
+def _when(task: Task, tz: ZoneInfo, now: int) -> str:
+    """"Сегодня в 15:00": when the thing itself is."""
+    when = show(task.due_at, tz, now) if task.due_at is not None else ""
+    return when[:1].upper() + when[1:]
 
 
 # From this reminder on they come daily: ask whether it still matters.
 STILL_NEEDED_FROM = 6
 
 
-def reminder(task: Task, names: dict[int, str]) -> tuple[str, Buttons]:
+def reminder(task: Task, names: dict[int, str], tz: ZoneInfo, now: int) -> tuple[str, Buttons]:
     again = " <i>(ещё раз)</i>" if task.nags else ""
     if task.nags >= STILL_NEEDED_FROM:
         again = "\n<i>Напоминаю уже несколько дней — ещё актуально? Если нет, удали.</i>"
+    when = ""
+    if _early(task, now):
+        again, when = "", f"{_when(task, tz, now)}: "
     asker = f"\n<i>Просит {esc(names.get(task.owner_id, '?'))}</i>" if task.owner_id != task.assignee_id else ""
-    return f"⏰ {_star(task)}{esc(task.text)}{_progress(task)}{again}{asker}", [
+    return f"⏰ {when}{_star(task)}{esc(task.text)}{_progress(task)}{again}{asker}", [
         [("✅ Готово", f"done:{task.id}")],
         [("+15 мин", f"snz:{task.id}:15"), ("+1 час", f"snz:{task.id}:60"), ("Завтра", f"tmr:{task.id}")],
         [("🕐 Другое время", f"edit:{task.id}"), ("🗑 Удалить", f"del:{task.id}")],
     ]
 
 
-def push_payload(task: Task, names: dict[int, str]) -> dict:
+def push_payload(task: Task, names: dict[int, str], tz: ZoneInfo, now: int) -> dict:
     """What the service worker shows (plain text, no HTML)."""
     body = "Напоминаю ещё раз" if task.nags else "Напоминание"
+    if _early(task, now):
+        body = _when(task, tz, now)
     if task.owner_id != task.assignee_id:
         body += f" · просит {names.get(task.owner_id, '?')}"
     return {"task_id": task.id, "title": f"⏰ {task.text}", "body": body, "tag": f"task-{task.id}"}
@@ -115,6 +138,9 @@ def planned(
         text = f"💭 Когда-нибудь{whom}: {esc(task.text)}{_tag(list_name)}"
     elif task.due_at is None:
         text = f"📥 Во входящих{whom}: {esc(task.text)}{_tag(list_name)}"
+    elif task.remind_before:
+        # Not "Напомню в 15:00": the first reminder comes earlier.
+        text = f"⏰ {_when(task, tz, now)}{whom}: {esc(task.text)}{_repeat(task)}{_before(task)}{_tag(list_name)}"
     else:
         text = f"⏰ Напомню {show(task.due_at, tz, now)}{whom}: {esc(task.text)}{_repeat(task)}{_tag(list_name)}"
     return text, [[("🕐 Изменить время", f"edit:{task.id}"), ("🗑 Удалить", f"del:{task.id}")]]
@@ -123,7 +149,7 @@ def planned(
 def assigned(task: Task, owner: str, tz: ZoneInfo, now: int) -> tuple[str, Buttons]:
     """To the person a task was set for."""
     when = f" {show(task.due_at, tz, now)}" if task.due_at is not None else ""
-    text = f"📌 {esc(owner)} просит напомнить тебе{when}: {esc(task.text)}{_repeat(task)}"
+    text = f"📌 {esc(owner)} просит напомнить тебе{when}: {esc(task.text)}{_repeat(task)}{_before(task)}"
     return text, [[("🕐 Другое время", f"edit:{task.id}"), ("🗑 Удалить", f"del:{task.id}")]]
 
 
@@ -204,10 +230,10 @@ def settings_view(p: Prefs) -> tuple[str, Buttons]:
     )
 
 
-def undo_button(task: Task) -> Buttons:
-    """Under "✅ …" / "🗑 …": a missed tap can be taken back (not for a
-    repeating task: its "done" already moved it on)."""
-    return [] if task.repeat else [[("↩️ Вернуть", f"undo:{task.id}")]]
+def undo_button(task_id: int) -> Buttons:
+    """Under "✅ …" / "🗑 …": a missed tap can be taken back. For a repeating
+    task that's done, task_id is the done copy: undoing it moves the task back."""
+    return [[("↩️ Вернуть", f"undo:{task_id}")]]
 
 
 def done(task: Task) -> str:

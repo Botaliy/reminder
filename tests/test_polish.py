@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from aiohttp.test_utils import TestClient, TestServer
 
 from app.bot import Bot
-from app.db import DONE, OPEN
+from app.db import OPEN
 from app.parse import Parser
 from app.scheduler import Scheduler
 from app.web import build_app
@@ -33,13 +33,20 @@ def test_undo_in_the_bot(store, settings):
     assert tg.answers[-1] == "Вернул"
 
 
-def test_no_undo_for_a_repeating_task(store, settings):
+def test_undo_for_a_repeating_task(store, settings):
     task = store.add(ME, ME, "мусор", ts("2026-11-30 10:00"), NOW, "weekly")
     tg = FakeTelegram()
     bot = Bot(tg, store, Parser(SimpleNamespace(messages=FakeMessages()), "m"), settings, clock=Clock(NOW))
     press(bot, f"done:{task.id}")
-    assert tg.edited[-1]["buttons"] == []
-    assert store.done_for(ME)[0].status == DONE
+    [copy] = store.done_for(ME)
+    assert tg.edited[-1]["buttons"] == [[("↩️ Вернуть", f"undo:{copy.id}")]]
+    assert store.get(task.id).due_at == ts("2026-12-07 10:00")
+    press(bot, f"undo:{copy.id}")
+    fresh = store.get(task.id)
+    # Back to the missed time, reminding again in half an hour; the copy is gone.
+    assert (fresh.due_at, fresh.next_at, fresh.status) == (ts("2026-11-30 10:00"), NOW + 1800, OPEN)
+    assert store.done_for(ME) == [] and tg.answers[-1] == "Вернул"
+    assert tg.edited[-1]["text"].startswith("⏰ Напомню сегодня в 10:00: мусор")
 
 
 def test_nags_slow_down_to_daily(store, settings):

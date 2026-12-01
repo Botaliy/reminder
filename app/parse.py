@@ -15,13 +15,14 @@ from zoneinfo import ZoneInfo
 import anthropic
 from pydantic import BaseModel
 
-from app.times import to_ts
+from app.db import clamp_before, repeat_fields
+from app.times import mask_of, to_ts
 
 log = logging.getLogger("reminders.parse")
 
 MAX_INPUT_CHARS = 500
 MAX_TEXT_CHARS = 300
-# More tasks from one message than this are left out (each is another AI request).
+# More tasks from one message than this are left out.
 MAX_OTHERS = 5
 MAX_AHEAD = datetime.timedelta(days=5 * 365)
 # "в 10" said at 10:00:30 is not in the past yet.
@@ -38,11 +39,17 @@ SYSTEM = """Ты разбираешь короткие сообщения для
 завтра», «отметь молоко сделанным», «удали задачу про банк». Тогда is_task — false.
 - text: что сделать, коротко, без слов о времени и без «напомни»: «позвонить в банк», \
 «купить фильтр для воды». Язык сообщения сохраняй.
-- due: когда напомнить, местное время в формате YYYY-MM-DDTHH:MM, или null, если время не названо.
+- due: когда это дело, местное время в формате YYYY-MM-DDTHH:MM, или null, если время не названо.
+- remind_before: за сколько минут до due напомнить, если просят заранее: «встреча в 15:00, \
+напомни за час» — due 15:00 и remind_before 60; «за 15 минут» — 15, «за день» — 1440. due — \
+всегда время самого дела, remind_before из него не вычитай. Если заранее не просят — 0.
 - repeat: если просят повторять — "daily" (каждый день), "weekdays" (по будням), "weekly" \
 (каждую неделю или «каждый понедельник»), "monthly" (каждый месяц, «каждое 5-е число»), "yearly" \
 (каждый год, «день рождения 5 марта»); иначе null. Для повторяющейся задачи due — ближайший раз; \
 если время не названо, 09:00.
+- weekdays: если названо несколько дней недели («по вторникам и четвергам в 19») — repeat \
+"weekly", weekdays их номера (0 — понедельник … 6 — воскресенье), например [1, 3], а due — \
+ближайший из этих дней. Если день один или дней нет — пустой список.
 - every: раз во сколько единиц повторять: «каждые 2 недели» — weekly и 2, «раз в 3 месяца» — \
 monthly и 3, «через день» — daily и 2; обычно 1.
 - assignee: кому напомнить. Если просят напомнить другому человеку («напомни Лене», «скажи \
@@ -54,9 +61,10 @@ monthly и 3, «через день» — daily и 2; обычно 1.
 - someday: true, если человек сам говорит, что срока нет («когда-нибудь», «как-нибудь», \
 «при случае», «на будущее»); иначе false.
 - others: если в сообщении несколько отдельных дел («купить молоко, в 6 позвонить маме, завтра \
-отчёт»), все поля выше — только про первое, а остальные перечисли тут, каждое отдельной фразой \
-вместе с его временем, словами человека («в 6 позвонить маме», «завтра отчёт»). Одно дело с \
-подробностями («купить молоко, хлеб и сыр») — это одно дело, others пустой.
+отчёт»), все поля выше — только про первое, а остальные дела — тут, каждое отдельной полной \
+формой (text, due, repeat, every, weekdays, remind_before, assignee, list, someday, important), \
+заполненной по тем же правилам. Одно дело с подробностями («купить молоко, хлеб и сыр») — это \
+одно дело, others пустой.
 - important: true, если человек подчёркивает важность или срочность («важно», «срочно», \
 «обязательно», «не забыть ни в коем случае»); иначе false. Эти слова в text не пиши.
 
@@ -76,19 +84,25 @@ WHEN_HINT = (
 )
 
 
-class Parsed(BaseModel):
-    is_task: bool
-    command: bool
+class Item(BaseModel):
+    """One task as the AI fills it in."""
     text: str
     due: str | None
     # Required, nullable: structured output always fills every field.
     repeat: Literal["daily", "weekdays", "weekly", "monthly", "yearly"] | None
     every: int
+    weekdays: list[int]
+    remind_before: int
     assignee: str | None
     list: str | None
     someday: bool
     important: bool
-    others: list[str]
+
+
+class Parsed(Item):
+    is_task: bool
+    command: bool
+    others: list[Item]
 
 
 @dataclass
@@ -103,9 +117,11 @@ class Result:
     someday: bool = False
     important: bool = False
     command: bool = False
-    others: list[str] = field(default_factory=list)  # more tasks in the same message, as phrases
+    others: list["Result"] = field(default_factory=list)  # more tasks in the same message
     input_tokens: int = 0
     output_tokens: int = 0
+    remind_before: int = 0  # minutes ahead of due_at, only with a due_at
+    repeat_mask: int = 0  # weekly on several days (app.times.mask_of)
 
 
 class ParseError(Exception):
@@ -126,6 +142,30 @@ def due_to_ts(due: str | None, tz: ZoneInfo, now: int) -> int | None:
         log.warning("Due out of range: %r", due)
         return None
     return max(ts, now)
+
+
+def checked(item: Item, is_task: bool, tz: ZoneInfo, now: int, people: list[str], lists: list[str]) -> Result:
+    """What the AI filled in, kept within what's allowed: a sane time, a known
+    person and list, a repeat only with a time."""
+    text = " ".join(item.text.split())[:MAX_TEXT_CHARS]
+    due_at = due_to_ts(item.due, tz, now)
+    repeat = item.repeat if due_at is not None else None
+    every, mask = repeat_fields(repeat, item.every, mask_of(item.weekdays))
+    assignee = next((p for p in people if item.assignee and p.lower() == item.assignee.strip().lower()), None)
+    list_name = next((n for n in lists if item.list and n.casefold() == item.list.strip().casefold()), None)
+    return Result(
+        is_task=is_task and bool(text),
+        text=text,
+        due_at=due_at,
+        repeat=repeat,
+        every=every,
+        assignee=assignee,
+        list_name=list_name,
+        someday=item.someday and due_at is None,
+        important=item.important,
+        remind_before=clamp_before(item.remind_before, due_at),
+        repeat_mask=mask,
+    )
 
 
 def now_line(now: int, tz: ZoneInfo) -> str:
@@ -157,8 +197,8 @@ class Parser:
         try:
             response = await self.api.messages.parse(
                 model=self.model,
-                # The answer is a few dozen tokens; the rest is room for thinking.
-                max_tokens=1024,
+                # The answer is a few dozen tokens a task (up to 1 + MAX_OTHERS); the rest is room for thinking.
+                max_tokens=2048,
                 system=SYSTEM,
                 messages=[{"role": "user", "content": "\n".join(parts)}],
                 output_config={"effort": "low"},
@@ -171,25 +211,13 @@ class Parser:
         if response.stop_reason == "refusal" or parsed is None:
             log.warning("No answer from the AI: %s", response.stop_reason)
             raise ParseError
-        text = " ".join(parsed.text.split())[:MAX_TEXT_CHARS]
-        due_at = due_to_ts(parsed.due, tz, now)
-        assignee = next((p for p in people or [] if parsed.assignee and p.lower() == parsed.assignee.strip().lower()), None)
-        list_name = next((n for n in lists or [] if parsed.list and n.casefold() == parsed.list.strip().casefold()), None)
-        return Result(
-            is_task=parsed.is_task and bool(text),
-            text=text,
-            due_at=due_at,
-            repeat=parsed.repeat if due_at is not None else None,
-            every=max(1, min(parsed.every, 99)) if parsed.repeat and due_at is not None else 1,
-            assignee=assignee,
-            list_name=list_name,
-            someday=parsed.someday and due_at is None,
-            important=parsed.important,
-            command=parsed.command and not parsed.is_task,
-            others=[" ".join(o.split())[:MAX_INPUT_CHARS] for o in parsed.others if o.strip()][:MAX_OTHERS],
-            input_tokens=response.usage.input_tokens,
-            output_tokens=response.usage.output_tokens,
-        )
+        result = checked(parsed, parsed.is_task, tz, now, people or [], lists or [])
+        result.command = parsed.command and not parsed.is_task
+        # The others come in the same answer: no tokens of their own.
+        others = [checked(o, True, tz, now, people or [], lists or []) for o in parsed.others[:MAX_OTHERS]]
+        result.others = [o for o in others if o.is_task]
+        result.input_tokens, result.output_tokens = response.usage.input_tokens, response.usage.output_tokens
+        return result
 
 
 # --- commands about existing tasks ("перенеси всё рабочее на понедельник") --
@@ -208,15 +236,18 @@ COMMAND_SYSTEM = """Ты помощник в приложении задач. Т
 - done: отметить сделанными. delete: удалить.
 - list: переложить в список list (название ровно как в запросе).
 - star: пометить важными. someday: убрать время, «когда-нибудь».
+- rename: переименовать задачу, новый текст в text («переименуй … в …», «исправь на …», «не \
+молоко, а кефир»): коротко, без слов о времени. Одна задача на действие.
 Используй только id из <tasks>. Если непонятно, о каких задачах речь, — actions пустой, а в \
 answer переспроси."""
 
 
 class Action(BaseModel):
-    kind: Literal["move", "done", "delete", "list", "star", "someday"]
+    kind: Literal["move", "done", "delete", "list", "star", "someday", "rename"]
     task_ids: list[int]
     due: str | None
     list: str | None
+    text: str | None
 
 
 class Plan(BaseModel):
@@ -230,6 +261,7 @@ class Step:
     task_ids: list[int]
     due_at: int | None = None
     list_name: str | None = None
+    text: str | None = None
 
 
 @dataclass
@@ -282,6 +314,10 @@ async def plan_command(
             name = next((n for n in lists if action.list and n.casefold() == action.list.strip().casefold()), None)
             if name:
                 steps.append(Step("list", ids, list_name=name))
+        elif action.kind == "rename":
+            text = " ".join((action.text or "").split())[:MAX_TEXT_CHARS]
+            if text:
+                steps.append(Step("rename", ids[:1], text=text))
         else:
             steps.append(Step(action.kind, ids))
     return PlanResult(

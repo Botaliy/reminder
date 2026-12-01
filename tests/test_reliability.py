@@ -108,12 +108,36 @@ def test_reply_to_the_planned_message_moves_it(store, settings):
     assert task.due_at == ts("2026-12-02 11:00")
 
 
-def test_reply_without_a_time(store, settings):
+def test_reply_without_a_time_is_a_command_about_that_task(store, settings):
+    from app.parse import Action, Plan
+    task = store.add(ME, ME, "полить цветы", ts("2026-11-30 13:00"), NOW)
+    other = store.add(ME, ME, "купить молоко", None, NOW)
+    store.sent(task.id, ts("2026-11-30 13:00"), 777, ts("2026-11-30 13:30"))
+    bot, tg, messages = make_bot(
+        store, settings, parsed(False, "полить цветы", None),
+        Plan(answer="Переименую в «полить фикус»", actions=[
+            Action(kind="rename", task_ids=[task.id], due=None, list=None, text="  полить   фикус "),
+        ]),
+    )
+    say(bot, "переименуй в полить фикус", reply_to=777)
+    tasks_sent = messages.calls[1]["messages"][0]["content"]
+    assert f"{task.id} | полить цветы |" in tasks_sent and "купить молоко" not in tasks_sent
+    assert tg.sent[-1]["buttons"][0][0][0] == "✅ Сделать"
+    asyncio.run(bot.handle({"update_id": 2, "callback_query": {
+        "id": "cb", "from": {"id": ME}, "data": tg.sent[-1]["buttons"][0][0][1],
+        "message": {"message_id": 9, "chat": {"id": ME}},
+    }}))
+    assert store.get(task.id).text == "полить фикус" and store.get(other.id).text == "купить молоко"
+    assert "переименовано: 1" in tg.edited[-1]["text"]
+    assert len(store.open_for(ME)) == 2
+
+
+def test_reply_without_a_time_when_the_ai_is_down(store, settings):
     task = store.add(ME, ME, "полить цветы", ts("2026-11-30 13:00"), NOW)
     store.sent(task.id, ts("2026-11-30 13:00"), 777, ts("2026-11-30 13:30"))
-    bot, tg, _ = make_bot(store, settings, parsed(False, "полить цветы", None))
+    bot, tg, _ = make_bot(store, settings, parsed(False, "полить цветы", None), api_down())
     say(bot, "ок", reply_to=777)
-    assert "Не понял время" in tg.sent[-1]["text"]
+    assert "ИИ сейчас не отвечает" in tg.sent[-1]["text"]
     assert len(store.open_for(ME)) == 1
 
 

@@ -81,7 +81,7 @@ def test_search_finds_done_too(store):
 def test_reminder_shows_star_and_progress(store):
     task = store.add(ME, ME, "уборка", NOW, NOW, important=True)
     store.set_fields(task.id, checklist='[{"text": "a", "done": true}, {"text": "b", "done": false}]')
-    text, _ = views.reminder(store.get(task.id), {ME: "Я"})
+    text, _ = views.reminder(store.get(task.id), {ME: "Я"}, TZ, NOW)
     assert text.startswith("⏰ ⭐ уборка <i>☑ 1/2</i>")
 
 

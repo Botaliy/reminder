@@ -14,7 +14,8 @@ the text is saved as it is and the bot asks "when?" with buttons.
 A new time for a task comes three ways: a reply to the bot's message about
 it, a quick-pick button, or the next message after "when?" — but only if
 that message is just a time; "завтра в 10 позвонить в банк" right after
-"купить фильтр" is a new task, not the filter's time.
+"купить фильтр" is a new task, not the filter's time. A reply without a time
+is a command about that one task ("переименуй в …").
 """
 
 import asyncio
@@ -36,8 +37,10 @@ from app.actions import (
     created,
     list_id,
     plan_for,
+    postpone_tomorrow,
     read_message,
     retimed,
+    snooze_task,
     tell,
 )
 from app.config import Settings
@@ -52,7 +55,7 @@ from app.prefs import (
     prefs_of,
 )
 from app.telegram import Telegram, TelegramError
-from app.times import MORNING_HOUR, after_quiet_hours, at_hour, next_weekday_at, same_time_tomorrow
+from app.times import MORNING_HOUR, after_quiet_hours, at_hour, next_weekday_at
 from app.voice import Transcriber, VoiceError
 
 log = logging.getLogger("reminders.bot")
@@ -256,22 +259,16 @@ class Bot:
             )
             return
         await self.create(user_id, result, now)
-        # "купить молоко, в 6 позвонить маме": each of the others on its own.
-        for phrase in result.others:
-            try:
-                more = await read_message(self.store, self.parser, self.settings, user_id, phrase, now)
-            except (LimitReached, ParseError) as e:
-                await self.save_as_is(user_id, phrase, now, limit=isinstance(e, LimitReached))
-                continue
-            if more.is_task:
-                await self.create(user_id, more, now)
+        # "купить молоко, в 6 позвонить маме": the others came in the same answer.
+        for more in result.others:
+            await self.create(user_id, more, now)
 
     async def create(self, user_id: int, result, now: int) -> None:
         for_whom = assignee_id(self.settings, user_id, result.assignee)
         task = self.store.add(
             user_id, for_whom, result.text, result.due_at, now, result.repeat,
             list_id(self.store, user_id, result.list_name, self.settings.allowed), result.someday, result.important,
-            result.every,
+            result.every, result.remind_before, result.repeat_mask,
         )
         await created(self.tg, self.settings, task, now, self.store)
         if task.due_at is None and not task.someday:
@@ -281,8 +278,9 @@ class Bot:
 
     async def retime(self, user_id: int, task: Task, text: str, now: int, sure: bool) -> bool:
         """A new time for the task from a message. sure: it was a reply to the
-        task's message, so it can only be about this task. Otherwise it counts
-        only if it's just a time; False: it's something else, a new task."""
+        task's message, so it can only be about this task — without a time
+        it's a command about it ("переименуй в …"). Otherwise it counts only
+        if it's just a time; False: it's something else, a new task."""
         try:
             result = await read_message(self.store, self.parser, self.settings, user_id, text, now, task.text)
         except (LimitReached, ParseError) as e:
@@ -293,20 +291,23 @@ class Bot:
             return True
         if result.due_at is None or not (sure or same_task(result.text, task.text)):
             if sure:
-                await self.tg.send(user_id, views.NO_TIME_HEARD)
+                await self.run_command(user_id, text, now, only=task)
             return sure
-        self.store.set_due(task.id, result.due_at)
+        self.store.set_due(task.id, result.due_at, now)
         await retimed(self.store, self.tg, self.settings, task, user_id, now)
         if result.repeat:
-            self.store.set_repeat(task.id, result.repeat, result.every)
+            self.store.set_repeat(task.id, result.repeat, result.every, result.repeat_mask)
+        if result.remind_before:
+            self.store.set_remind_before(task.id, result.remind_before, now)
         await self.send_planned(user_id, task.id, now)
         return True
 
-    async def run_command(self, user_id: int, text: str, now: int) -> None:
-        """"перенеси всё рабочее на понедельник": the plan, then "✅ Сделать"."""
+    async def run_command(self, user_id: int, text: str, now: int, only: Task | None = None) -> None:
+        """"перенеси всё рабочее на понедельник": the plan, then "✅ Сделать".
+        only: about this one task (a reply to its message)."""
         await self.tg.typing(user_id)
         try:
-            plan = await plan_for(self.store, self.parser, self.settings, user_id, text, now)
+            plan = await plan_for(self.store, self.parser, self.settings, user_id, text, now, only=only)
         except LimitReached:
             await self.tg.send(user_id, views.LIMIT_REACHED)
             return
@@ -432,6 +433,16 @@ class Bot:
         if action == "undo":
             p = prefs_of(self.store, self.settings, task.assignee_id)
             nag_at = after_quiet_hours(now + 1800, self.settings.tz, p.quiet_start, p.quiet_end)
+            if task.copy_of is not None:
+                # A done time of a repeating task: the task itself goes back to it.
+                original = self.store.undo_advance(task.id, now, nag_at)
+                if original is None:
+                    await self.tg.answer(query["id"], "Эту отметку уже не вернуть")
+                    await self.tg.edit(chat_id, message_id, views.done(task))
+                    return
+                await self.tg.answer(query["id"], "Вернул")
+                await self.edit_planned(chat_id, message_id, original, now)
+                return
             if self.store.reopen(task.id, now, nag_at):
                 await self.tg.answer(query["id"], "Вернул")
             else:
@@ -450,23 +461,27 @@ class Bot:
             status = DONE if action == "done" else CANCELLED
             # Message ids are per chat: the live reminder is in the assignee's.
             skip = message_id if user_id == task.assignee_id else None
-            view = await close_task(self.store, self.tg, self.settings, task, status, now, by=user_id, skip_msg=skip)
+            closed = await close_task(self.store, self.tg, self.settings, task, status, now, by=user_id, skip_msg=skip)
             await self.tg.answer(query["id"], "Готово 👍" if status == DONE else "Удалено")
             if from_list:
                 await self.redraw_list(user_id, chat_id, message_id)
-            elif view:
-                await self.tg.edit(chat_id, message_id, view, views.undo_button(task))
+            elif closed:
+                await self.tg.edit(chat_id, message_id, closed.view, views.undo_button(closed.undo_id))
         elif action in ("snz", "tmr"):
+            skip = message_id if user_id == task.assignee_id else None
             if action == "tmr":
-                until = same_time_tomorrow(now, self.tz)
+                until = await postpone_tomorrow(self.store, self.tg, self.settings, task, user_id, now, skip_msg=skip)
             elif arg.isdigit() and 0 < int(arg) <= MAX_SNOOZE_MINUTES:
-                until = now + int(arg) * 60
+                until = await snooze_task(self.store, self.tg, self.settings, task, int(arg), now, skip_msg=skip)
             else:
                 await self.tg.answer(query["id"])
                 return
-            self.store.snooze(task.id, until)
             await self.tg.answer(query["id"], "Отложено")
-            await self.tg.edit(chat_id, message_id, views.snoozed(task, until, self.tz, now))
+            moved = self.store.get(task.id) if action == "tmr" and not task.repeat else None
+            if moved:
+                await self.tg.edit(chat_id, message_id, views.moved(moved, self.tz, now))
+            else:
+                await self.tg.edit(chat_id, message_id, views.snoozed(task, until, self.tz, now))
         elif action == "edit":
             await self.tg.answer(query["id"])
             await self.ask_when(user_id, task, now)
@@ -495,7 +510,7 @@ class Bot:
             text, buttons = views.ask_when(task, self.tz, now)
             await self.tg.edit(chat_id, message_id, text, buttons)
             return
-        self.store.set_due(task.id, due_at)
+        self.store.set_due(task.id, due_at, now)
         await retimed(self.store, self.tg, self.settings, task, user_id, now, skip_msg=message_id)
         if due_at is None:
             self.store.set_someday(task.id, False)  # "Без времени": the inbox
@@ -560,11 +575,11 @@ class Bot:
             return
         if what in ("tmr", "mon"):
             due = at_hour(now, self.tz, MORNING_HOUR, days=1) if what == "tmr" else next_weekday_at(now, self.tz, 0, MORNING_HOUR)
-            self.store.set_due(task.id, due)
+            self.store.set_due(task.id, due, now)
             await retimed(self.store, self.tg, self.settings, task, user_id, now)
         elif what == "sd":
             if task.due_at is not None:
-                self.store.set_due(task.id, None)
+                self.store.set_due(task.id, None, now)
             self.store.set_someday(task.id, True)
         elif what in ("done", "del"):
             await close_task(self.store, self.tg, self.settings, task, DONE if what == "done" else CANCELLED, now, by=user_id)

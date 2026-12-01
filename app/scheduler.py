@@ -1,6 +1,7 @@
 """Sends reminders when they're due and keeps nagging until "done".
 
-The first reminder comes at the time that was set, whatever the hour. Repeats
+The first reminder comes at the time that was set, whatever the hour (or that
+much earlier, when asked: "встреча в 15, напомни за час"). Repeats
 come 30 minutes later, then 2 hours, then every 4 hours, but not in the quiet
 hours: one that falls there waits for the morning. The previous reminder
 message is deleted, so the chat holds one live reminder per task.
@@ -100,11 +101,12 @@ class Scheduler:
 
     async def remind(self, task: Task, now: int) -> None:
         assert task.next_at is not None
-        text, buttons = views.reminder(task, self.settings.allowed)
+        s = self.settings
+        text, buttons = views.reminder(task, s.allowed, s.tz, now)
         prefs = self.prefs(task.assignee_id)
         pushed = 0
         if self.push and prefs.channel in ("both", "push"):
-            pushed = await self.push.send(task.assignee_id, views.push_payload(task, self.settings.allowed))
+            pushed = await self.push.send(task.assignee_id, views.push_payload(task, s.allowed, s.tz, now))
         msg_id = None
         # "Only push" with no browser that took it: Telegram after all.
         if prefs.channel != "push" or not pushed:
@@ -115,7 +117,11 @@ class Scheduler:
                 if not pushed:
                     self.store.retry_later(task.id, task.next_at, now + RETRY_SECONDS)
                     return
-        if not self.store.sent(task.id, task.next_at, msg_id, self.next_nag(now, task.nags, prefs)):
+        # "Напомни за час": this one is ahead of the time; the one at the time starts the nagging.
+        early = task.due_at is not None and now < task.due_at
+        next_at = task.due_at if early else self.next_nag(now, task.nags, prefs)
+        assert next_at is not None
+        if not self.store.sent(task.id, task.next_at, msg_id, next_at, count=not early):
             # Done or snoozed while it was being sent: the new message is stale.
             if msg_id:
                 await self.tg.edit(task.assignee_id, msg_id, text)

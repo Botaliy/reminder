@@ -1,3 +1,4 @@
+import { WEEKDAYS_MON } from "./format";
 import { tgInitData } from "./telegram";
 
 export type Task = {
@@ -26,6 +27,12 @@ export type Task = {
   is_copy: boolean;
   /** Who ticked it off (or deleted it). */
   done_by: number | null;
+  /** Minutes before due_at the first reminder comes; 0: at the time. */
+  remind_before: number;
+  /** Weekly on these weekdays (0 = Monday), sorted; []: weekly from the due date. */
+  repeat_days: number[];
+  /** When the next reminder goes out (after a snooze, later than due_at). */
+  next_at: number | null;
 };
 
 export type ChecklistItem = { text: string; done: boolean };
@@ -49,8 +56,9 @@ const UNITS: Partial<Record<Repeat, [string, string, string]>> = {
   yearly: ["год", "года", "лет"],
 };
 
-/** "каждую неделю", "каждые 2 недели" — like the bot's repeat_label. */
-export function repeatLabel(repeat: Repeat, every = 1): string {
+/** "каждую неделю", "каждые 2 недели", "по вт, чт" — like the bot's repeat_label. */
+export function repeatLabel(repeat: Repeat, every = 1, days: number[] = []): string {
+  if (repeat === "weekly" && days.length >= 2) return `по ${days.map((d) => WEEKDAYS_MON[d]).join(", ")}`;
   const units = UNITS[repeat];
   if (every <= 1 || !units) return REPEAT_LABELS[repeat].toLowerCase();
   const [one, few, many] = units;

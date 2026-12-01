@@ -19,6 +19,8 @@ OPEN, DONE, CANCELLED = "open", "done", "cancelled"
 # How a task comes back after "done" (app.times.next_occurrence); NULL = once.
 REPEATS = ("daily", "weekdays", "weekly", "monthly", "yearly")
 MAX_EVERY = 99
+# "напомни за неделю" at most: the first reminder this many minutes before due_at.
+MAX_REMIND_BEFORE = 7 * 24 * 60
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -44,7 +46,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     copy_of     INTEGER,                    -- a done time of a repeating task: the task it came from
     repeat_every INTEGER NOT NULL DEFAULT 1, -- "каждые 2 недели": 2
     asker_told  INTEGER NOT NULL DEFAULT 0, -- the asker heard it's still not done
-    done_by     INTEGER                     -- who ticked it off or deleted it
+    done_by     INTEGER,                    -- who ticked it off or deleted it
+    remind_before INTEGER NOT NULL DEFAULT 0, -- minutes before due_at the first reminder goes out
+    repeat_mask INTEGER NOT NULL DEFAULT 0  -- weekly on several days: bit i = weekday i (0 = Monday)
 );
 CREATE INDEX IF NOT EXISTS tasks_due ON tasks (status, next_at);
 CREATE INDEX IF NOT EXISTS tasks_assignee ON tasks (assignee_id, status);
@@ -142,6 +146,8 @@ MIGRATIONS = [
     ("tasks", "repeat_every", "INTEGER NOT NULL DEFAULT 1"),
     ("tasks", "asker_told", "INTEGER NOT NULL DEFAULT 0"),
     ("tasks", "done_by", "INTEGER"),
+    ("tasks", "remind_before", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "repeat_mask", "INTEGER NOT NULL DEFAULT 0"),
 ]
 MAX_NOTES = 4000
 MAX_CHECKLIST = 50
@@ -162,6 +168,34 @@ MAX_PENDING_LOGINS = 100
 
 def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def first_at(due_at: int | None, before: int, now: int) -> int | None:
+    """When the first reminder for due_at goes out: `before` minutes ahead if
+    that is still to come, otherwise at the time itself (None: no time)."""
+    if due_at is None:
+        return None
+    early = due_at - before * 60
+    return early if before > 0 and early > now else due_at
+
+
+def repeat_fields(repeat: str | None, every: int, mask: int) -> tuple[int, int]:
+    """(repeat_every, repeat_mask) as they are stored. A mask means weekly on
+    two days or more; with it, or with "weekdays", the step is always 1 (a
+    stale "каждые 2" must not skip every other week of them)."""
+    if not repeat:
+        return 1, 0
+    mask = mask & 0x7F if repeat == "weekly" else 0
+    if mask.bit_count() < 2:
+        mask = 0
+    if repeat == "weekdays" or mask:
+        return 1, mask
+    return max(1, min(every, MAX_EVERY)), 0
+
+
+def clamp_before(minutes: int, due_at: int | None) -> int:
+    """Minutes ahead to remind: 0..MAX_REMIND_BEFORE, and 0 without a time."""
+    return max(0, min(minutes, MAX_REMIND_BEFORE)) if due_at is not None else 0
 
 
 @dataclass
@@ -189,6 +223,8 @@ class Task:
     repeat_every: int = 1
     asker_told: int = 0
     done_by: int | None = None
+    remind_before: int = 0
+    repeat_mask: int = 0
 
     def items(self) -> list[dict]:
         try:
@@ -219,13 +255,16 @@ class Store:
     def add(
         self, owner_id: int, assignee_id: int, text: str, due_at: int | None, now: int, repeat: str | None = None,
         list_id: int | None = None, someday: bool = False, important: bool = False, every: int = 1,
+        remind_before: int = 0, repeat_mask: int = 0,
     ) -> Task:
+        every, repeat_mask = repeat_fields(repeat, every, repeat_mask)
+        before = clamp_before(remind_before, due_at)
         cur = self.db.execute(
             """INSERT INTO tasks (owner_id, assignee_id, text, due_at, next_at, created_at, repeat, list_id, someday, important,
-                                  repeat_every)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (owner_id, assignee_id, text, due_at, due_at, now, repeat, list_id, int(someday and due_at is None), int(important),
-             max(1, min(every, MAX_EVERY)) if repeat else 1),
+                                  repeat_every, remind_before, repeat_mask)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (owner_id, assignee_id, text, due_at, first_at(due_at, before, now), now, repeat, list_id,
+             int(someday and due_at is None), int(important), every, before, repeat_mask),
         )
         return self._task(self.db.execute("SELECT * FROM tasks WHERE id = ?", (cur.lastrowid,)).fetchone())
 
@@ -263,13 +302,33 @@ class Store:
         )
         return [self._task(r) for r in rows]
 
-    def set_due(self, task_id: int, due_at: int | None) -> bool:
-        """A new time for the task (None: no time); the reminders start over."""
+    def set_due(self, task_id: int, due_at: int | None, now: int) -> bool:
+        """A new time for the task (None: no time, and nothing to remind ahead
+        of); the reminders start over."""
+        task = self.get(task_id)
+        if not task or task.status != OPEN:
+            return False
+        before = clamp_before(task.remind_before, due_at)
         cur = self.db.execute(
-            """UPDATE tasks SET due_at = ?, next_at = ?, nags = 0, repeat_day = NULL, asker_told = 0,
+            """UPDATE tasks SET due_at = ?, next_at = ?, nags = 0, repeat_day = NULL, asker_told = 0, remind_before = ?,
                    someday = CASE WHEN ? IS NULL THEN someday ELSE 0 END
                WHERE id = ? AND status = ?""",
-            (due_at, due_at, due_at, task_id, OPEN),
+            (due_at, first_at(due_at, before, now), before, due_at, task_id, OPEN),
+        )
+        return cur.rowcount > 0
+
+    def set_remind_before(self, task_id: int, minutes: int, now: int) -> bool:
+        """How long ahead to remind. The next reminder moves only while none
+        went out for this time yet: a task already nagging keeps nagging."""
+        task = self.get(task_id)
+        if not task or task.status != OPEN:
+            return False
+        before = clamp_before(minutes, task.due_at)
+        next_at = task.next_at
+        if task.due_at is not None and task.due_at > now and task.nags == 0:
+            next_at = first_at(task.due_at, before, now)
+        cur = self.db.execute(
+            "UPDATE tasks SET remind_before = ?, next_at = ? WHERE id = ? AND status = ?", (before, next_at, task_id, OPEN),
         )
         return cur.rowcount > 0
 
@@ -280,8 +339,9 @@ class Store:
         )
         return cur.rowcount > 0
 
-    def sent(self, task_id: int, was_next_at: int, msg_id: int | None, next_at: int) -> bool:
-        """A reminder went out: schedule the next one.
+    def sent(self, task_id: int, was_next_at: int, msg_id: int | None, next_at: int, count: bool = True) -> bool:
+        """A reminder went out: schedule the next one. count=False: an early
+        one ("встреча через час"), the nagging hasn't started.
 
         Only if the task is still where the scheduler found it: someone may
         have pressed "done" or snoozed it (on an older message) while this one
@@ -289,9 +349,9 @@ class Store:
         """
         cur = self.db.execute(
             # msg_id None: it went out as a push only, the last Telegram message stays.
-            """UPDATE tasks SET nags = nags + 1, msg_id = COALESCE(?, msg_id), next_at = ?
+            """UPDATE tasks SET nags = nags + ?, msg_id = COALESCE(?, msg_id), next_at = ?
                WHERE id = ? AND status = ? AND next_at = ?""",
-            (msg_id, next_at, task_id, OPEN, was_next_at),
+            (int(count), msg_id, next_at, task_id, OPEN, was_next_at),
         )
         return cur.rowcount > 0
 
@@ -316,12 +376,12 @@ class Store:
         marks = ", ".join("?" * len(shared)) or "NULL"
         return f"(assignee_id = ? OR owner_id = ? OR list_id IN ({marks}))", [user_id, user_id, *shared]
 
-    def done_for(self, user_id: int, limit: int = 50) -> list[Task]:
+    def done_for(self, user_id: int, limit: int = 50, offset: int = 0) -> list[Task]:
         """Finished tasks someone did or asked for (or in a shared list), latest first."""
         where, args = self._mine_or_shared(user_id)
         rows = self.db.execute(
-            f"SELECT * FROM tasks WHERE {where} AND status = ? ORDER BY done_at DESC, id DESC LIMIT ?",
-            (*args, DONE, limit),
+            f"SELECT * FROM tasks WHERE {where} AND status = ? ORDER BY done_at DESC, id DESC LIMIT ? OFFSET ?",
+            (*args, DONE, limit, offset),
         )
         return [self._task(r) for r in rows]
 
@@ -344,50 +404,84 @@ class Store:
             task.list_id is not None and task.list_id in self.shared_list_ids(user_id)
         )
 
-    def set_repeat(self, task_id: int, repeat: str | None, every: int = 1) -> bool:
+    def set_repeat(self, task_id: int, repeat: str | None, every: int = 1, mask: int = 0) -> bool:
+        every, mask = repeat_fields(repeat, every, mask)
         cur = self.db.execute(
-            "UPDATE tasks SET repeat = ?, repeat_every = ?, repeat_day = NULL WHERE id = ? AND status = ?",
-            (repeat, max(1, min(every, MAX_EVERY)) if repeat else 1, task_id, OPEN),
+            "UPDATE tasks SET repeat = ?, repeat_every = ?, repeat_mask = ?, repeat_day = NULL WHERE id = ? AND status = ?",
+            (repeat, every, mask, task_id, OPEN),
         )
         return cur.rowcount > 0
 
-    def set_assignee(self, task_id: int, assignee_id: int) -> bool:
+    def set_assignee(self, task_id: int, assignee_id: int, now: int) -> bool:
         """Someone else gets the reminders now, from the start; the old reminder
         message is in the previous person's chat, so it's forgotten."""
+        task = self.get(task_id)
+        if not task or task.status != OPEN:
+            return False
         cur = self.db.execute(
-            "UPDATE tasks SET assignee_id = ?, next_at = due_at, nags = 0, msg_id = NULL WHERE id = ? AND status = ?",
-            (assignee_id, task_id, OPEN),
+            "UPDATE tasks SET assignee_id = ?, next_at = ?, nags = 0, msg_id = NULL WHERE id = ? AND status = ?",
+            (assignee_id, first_at(task.due_at, task.remind_before, now), task_id, OPEN),
         )
         return cur.rowcount > 0
 
     def advance(
         self, task_id: int, next_due: int, now: int, repeat_day: int | None = None, by: int | None = None,
-    ) -> bool:
+    ) -> int | None:
         """A repeating task is done this time: a done copy goes to history and
-        the task itself moves to its next time."""
+        the task itself moves to its next time. Returns the copy's id (to undo
+        it with), None if the task wasn't open."""
         self.db.execute("BEGIN")
         try:
             cur = self.db.execute(
                 """INSERT INTO tasks (owner_id, assignee_id, text, due_at, nags, status, created_at, done_at, list_id,
-                                      important, notes, checklist, copy_of, done_by)
+                                      important, notes, checklist, copy_of, done_by, repeat_day)
                    SELECT owner_id, assignee_id, text, due_at, nags, ?, created_at, ?, list_id,
-                          important, notes, checklist, id, ? FROM tasks
+                          important, notes, checklist, id, ?, repeat_day FROM tasks
                    WHERE id = ? AND status = ? AND repeat IS NOT NULL""",
                 (DONE, now, by, task_id, OPEN),
             )
-            if cur.rowcount:
-                # The next time starts with the checklist unticked.
-                items = [{**i, "done": False} for i in Task(**dict(self.db.execute(
-                    "SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())).items()]
+            copy_id = cur.lastrowid if cur.rowcount else None
+            if copy_id:
+                task = Task(**dict(self.db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()))
+                # The next time starts with the checklist unticked, and the asker may hear about it again.
+                items = [{**i, "done": False} for i in task.items()]
                 self.db.execute(
-                    "UPDATE tasks SET due_at = ?, next_at = ?, nags = 0, repeat_day = ?, checklist = ? WHERE id = ?",
-                    (next_due, next_due, repeat_day, json.dumps(items, ensure_ascii=False), task_id),
+                    """UPDATE tasks SET due_at = ?, next_at = ?, nags = 0, repeat_day = ?, checklist = ?, asker_told = 0
+                       WHERE id = ?""",
+                    (next_due, first_at(next_due, task.remind_before, now), repeat_day,
+                     json.dumps(items, ensure_ascii=False), task_id),
                 )
             self.db.execute("COMMIT")
         except BaseException:
             self.db.execute("ROLLBACK")
             raise
-        return cur.rowcount > 0
+        return copy_id
+
+    def undo_advance(self, copy_id: int, now: int, nag_at: int) -> int | None:
+        """Undo "done" on a repeating task: the task goes back to the time the
+        copy was done for, and the copy leaves the history. Only the latest
+        copy, and only while the task is still open and repeating. Returns the
+        task's id, None if it can't be undone."""
+        self.db.execute("BEGIN")
+        try:
+            copy = self.get(copy_id)
+            task = self.get(copy.copy_of) if copy and copy.copy_of is not None and copy.status == DONE else None
+            latest = self.db.execute("SELECT MAX(id) FROM tasks WHERE copy_of = ?", (task.id,)).fetchone()[0] if task else None
+            if not copy or not task or task.status != OPEN or not task.repeat or latest != copy.id or copy.due_at is None:
+                self.db.execute("ROLLBACK")
+                return None
+            first = first_at(copy.due_at, task.remind_before, now)
+            self.db.execute(
+                """UPDATE tasks SET due_at = ?, repeat_day = ?, checklist = ?, nags = 0, asker_told = 0, next_at = ?
+                   WHERE id = ?""",
+                (copy.due_at, copy.repeat_day, copy.checklist, first if first and first > now else nag_at, task.id),
+            )
+            self.db.execute("DELETE FROM tasks WHERE id = ?", (copy.id,))
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        return task.id
 
     def set_text(self, task_id: int, text: str) -> bool:
         cur = self.db.execute("UPDATE tasks SET text = ? WHERE id = ? AND status = ?", (text, task_id, OPEN))
@@ -397,11 +491,13 @@ class Store:
         """Undo "done" or "delete": reminders come back — at its time if that's
         still ahead, at nag_at if it has passed (undoing a missed tap must not
         silence the task for good)."""
+        task = self.get(task_id)
+        if not task or task.status == OPEN or task.copy_of is not None:
+            return False
+        first = first_at(task.due_at, task.remind_before, now)
         cur = self.db.execute(
-            """UPDATE tasks SET status = ?, done_at = NULL, nags = 0,
-                   next_at = CASE WHEN due_at IS NULL THEN NULL WHEN due_at > ? THEN due_at ELSE ? END
-               WHERE id = ? AND status != ? AND copy_of IS NULL""",
-            (OPEN, now, nag_at, task_id, OPEN),
+            "UPDATE tasks SET status = ?, done_at = NULL, nags = 0, next_at = ? WHERE id = ? AND status != ? AND copy_of IS NULL",
+            (OPEN, None if first is None else first if first > now else nag_at, task_id, OPEN),
         )
         return cur.rowcount > 0
 

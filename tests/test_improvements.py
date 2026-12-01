@@ -15,7 +15,7 @@ from app.parse import Parser
 from app.scheduler import Scheduler
 from app.times import repeat_label
 from app.web import build_app
-from tests.conftest import ME, TZ, WIFE, Clock, FakeMessages, FakeTelegram, parsed, ts
+from tests.conftest import ME, TZ, WIFE, Clock, FakeMessages, FakeTelegram, item, parsed, ts
 from tests.test_web import NOW, tma
 
 
@@ -69,18 +69,19 @@ def test_cleanup(store):
 def test_several_tasks_in_one_message(store, settings):
     bot, _tg, messages = make_bot(
         store, settings,
-        parsed(True, "купить молоко", None, others=["в 6 позвонить маме", "завтра отчёт"]),
-        parsed(True, "позвонить маме", "2026-11-30T18:00"),
-        parsed(True, "отчёт", "2026-12-01T09:00"),
+        parsed(True, "купить молоко", None, others=[
+            item("позвонить маме", "2026-11-30T18:00"), item("отчёт", "2026-12-01T09:00"), item("  ", None),
+        ]),
     )
     say(bot, "купить молоко, в 6 позвонить маме, завтра отчёт")
     assert sorted(t.text for t in store.open_for(ME)) == ["купить молоко", "отчёт", "позвонить маме"]
-    assert "<message>в 6 позвонить маме</message>" in messages.calls[1]["messages"][0]["content"]
+    assert next(t for t in store.open_for(ME) if t.text == "отчёт").due_at == ts("2026-12-01 09:00")
+    assert len(messages.calls) == 1  # one AI request for all of them
 
 
 def test_web_several_tasks(store, settings):
     messages = FakeMessages()
-    messages.replies = [parsed(True, "молоко", None, others=["в 6 позвонить маме"]), parsed(True, "позвонить маме", "2026-11-30T18:00")]
+    messages.replies = [parsed(True, "молоко", None, others=[item("позвонить маме", "2026-11-30T18:00")])]
     app = build_app(store, Parser(SimpleNamespace(messages=messages), "m"), FakeTelegram(), settings, "b",
                     clock=Clock(NOW), dist=SimpleNamespace())
 
@@ -118,7 +119,7 @@ def test_asker_hears_once_when_overdue(store, settings):
     asyncio.run(scheduler.tell_askers(clock.now))
     [told] = tg.sent
     assert told["chat_id"] == ME and "Лена ещё не отметил(а): забрать посылку" in told["text"]
-    store.set_due(task.id, ts("2026-11-30 14:00"))  # moved: may be told again later
+    store.set_due(task.id, ts("2026-11-30 14:00"), NOW)  # moved: may be told again later
     assert store.get(task.id).asker_told == 0
 
 

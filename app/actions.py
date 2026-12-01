@@ -6,13 +6,14 @@ who asked hears it's done)."""
 import datetime
 import logging
 import secrets
+from dataclasses import dataclass
 
 from app import views
 from app.config import Settings
 from app.db import CANCELLED, DONE, OPEN, Store, Task
-from app.parse import Parser, PlanResult, Result, Step, plan_command
+from app.parse import MAX_TEXT_CHARS, Parser, PlanResult, Result, Step, plan_command
 from app.telegram import Telegram, TelegramError
-from app.times import local, next_occurrence, show
+from app.times import before_label, local, next_occurrence, same_time_tomorrow, show
 
 log = logging.getLogger("reminders.actions")
 
@@ -89,22 +90,30 @@ async def created(tg: Telegram, settings: Settings, task: Task, now: int, store:
                     await tell(tg, member, text)
 
 
+@dataclass
+class Closed:
+    view: str  # what the task's message should now say
+    undo_id: int  # what "↩️ Вернуть" undoes: the done copy of a repeating task, else the task
+
+
 async def close_task(
     store: Store, tg: Telegram, settings: Settings, task: Task, status: str, now: int, by: int,
     skip_msg: int | None = None,
-) -> str | None:
+) -> Closed | None:
     """Done or deleted, by `by`. A repeating task that's done moves to its
-    next time instead. Returns what the task's message should now say, or None
-    if it was closed already.
+    next time instead. None if it was closed already.
 
     The reminder message in the chat (unless it's skip_msg, the one the button
     was pressed on) loses its buttons; if someone else asked for the task,
     they're told."""
+    undo_id = task.id
     if status == DONE and task.repeat and task.due_at is not None:
         day = task.repeat_day or local(task.due_at, settings.tz).day
-        next_due = next_occurrence(task.due_at, task.repeat, settings.tz, now, day, task.repeat_every)
-        if not store.advance(task.id, next_due, now, day if task.repeat in ("monthly", "yearly") else None, by=by):
+        next_due = next_occurrence(task.due_at, task.repeat, settings.tz, now, day, task.repeat_every, task.repeat_mask)
+        copy_id = store.advance(task.id, next_due, now, day if task.repeat in ("monthly", "yearly") else None, by=by)
+        if copy_id is None:
             return None
+        undo_id = copy_id
         view = views.done_repeating(task, next_due, settings.tz, now)
     else:
         if not store.finish(task.id, status, now, by=by):
@@ -118,8 +127,38 @@ async def close_task(
     for person in dict.fromkeys((task.owner_id, task.assignee_id)):
         if person != by:
             await tell(tg, person, views.closed_by(task, who, status))
-    return view
+    return Closed(view, undo_id)
 
+
+async def snooze_task(
+    store: Store, tg: Telegram, settings: Settings, task: Task, minutes: int, now: int, skip_msg: int | None = None,
+) -> int:
+    """Remind again in `minutes`; the task keeps its time. Returns that moment."""
+    return await _snooze_until(store, tg, settings, task, now + minutes * 60, now, skip_msg)
+
+
+async def _snooze_until(
+    store: Store, tg: Telegram, settings: Settings, task: Task, until: int, now: int, skip_msg: int | None,
+) -> int:
+    """The live reminder (unless it's skip_msg, where the button was pressed) says when."""
+    store.snooze(task.id, until)
+    if task.msg_id and task.msg_id != skip_msg:
+        await tg.edit(task.assignee_id, task.msg_id, views.snoozed(task, until, settings.tz, now))
+    return until
+
+
+async def postpone_tomorrow(
+    store: Store, tg: Telegram, settings: Settings, task: Task, by: int, now: int, skip_msg: int | None = None,
+) -> int:
+    """"Завтра": a one-off task really moves to this time tomorrow (it's no
+    longer overdue, the asker isn't told); a repeating one is only snoozed, so
+    the series keeps its time. Returns the new time."""
+    until = same_time_tomorrow(now, settings.tz)
+    if task.repeat:
+        return await _snooze_until(store, tg, settings, task, until, now, skip_msg)
+    store.set_due(task.id, until, now)
+    await retimed(store, tg, settings, task, by, now, skip_msg)
+    return until
 
 
 async def retimed(
@@ -153,6 +192,8 @@ def task_line(task: Task, settings: Settings, now: int, list_names: dict[int, st
         marks.append("важно")
     if task.repeat:
         marks.append("повтор")
+    if task.remind_before and task.due_at is not None:
+        marks.append("напомнить " + before_label(task.remind_before))
     if task.assignee_id != user_id:
         marks.append("для " + settings.allowed.get(task.assignee_id, "?"))
     if task.owner_id != user_id:
@@ -162,15 +203,19 @@ def task_line(task: Task, settings: Settings, now: int, list_names: dict[int, st
 
 
 async def plan_for(
-    store: Store, parser: Parser, settings: Settings, user_id: int, text: str, now: int,
+    store: Store, parser: Parser, settings: Settings, user_id: int, text: str, now: int, only: Task | None = None,
 ) -> PlanResult:
-    """The AI's plan for a command, over the tasks this person can touch.
-    Raises LimitReached or ParseError like read_message."""
+    """The AI's plan for a command, over the tasks this person can touch (or
+    just `only`: a reply to the message about it). Raises LimitReached or
+    ParseError like read_message."""
     day = datetime.datetime.fromtimestamp(now, settings.tz).date().isoformat()
     if store.ai_requests(user_id, day) >= settings.ai_daily_per_user:
         raise LimitReached
-    tasks = list({t.id: t for t in store.open_for(user_id) + store.open_asked_by(user_id) + store.open_shared(user_id)}.values())
-    tasks = tasks[:MAX_CONTEXT_TASKS]
+    if only:
+        tasks = [only]
+    else:
+        tasks = list({t.id: t for t in store.open_for(user_id) + store.open_asked_by(user_id) + store.open_shared(user_id)}.values())
+        tasks = tasks[:MAX_CONTEXT_TASKS]
     names = store.list_names()
     lines = [task_line(t, settings, now, names, user_id) for t in tasks]
     lists = [label for label, _ in list_choices(store, user_id, settings.allowed, now)]
@@ -190,7 +235,7 @@ async def apply_steps(store: Store, tg: Telegram, settings: Settings, user_id: i
                 continue
             ok = False
             if step.kind == "move":
-                ok = store.set_due(task.id, step.due_at)
+                ok = store.set_due(task.id, step.due_at, now)
                 if ok:
                     await retimed(store, tg, settings, task, user_id, now)
             elif step.kind in ("done", "delete"):
@@ -200,11 +245,14 @@ async def apply_steps(store: Store, tg: Telegram, settings: Settings, user_id: i
             elif step.kind == "star":
                 ok = store.set_fields(task.id, important=1)
             elif step.kind == "someday":
-                ok = (task.due_at is None or store.set_due(task.id, None)) and store.set_someday(task.id, True)
+                ok = (task.due_at is None or store.set_due(task.id, None, now)) and store.set_someday(task.id, True)
+            elif step.kind == "rename":
+                text = " ".join((step.text or "").split())[:MAX_TEXT_CHARS]
+                ok = bool(text) and store.set_text(task.id, text)
             if ok:
                 counts[step.kind] = counts.get(step.kind, 0) + 1
     labels = {"move": "перенесено", "done": "сделано", "delete": "удалено", "list": "переложено",
-              "star": "отмечено важным", "someday": "в «когда-нибудь»"}
+              "star": "отмечено важным", "someday": "в «когда-нибудь»", "rename": "переименовано"}
     done = [f"{labels[k]}: {n}" for k, n in counts.items()]
     return "✅ Готово — " + ", ".join(done) + "." if done else "Ничего не изменилось: задачи уже другие."
 

@@ -1,11 +1,11 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { api, ApiError, type Channel, type ChecklistItem, type Prefs, REPEAT_LABELS, type Repeat, repeatLabel, type Task } from "./api";
-import { clock, dayKey, dayTitle, doneDayTitle, fromInput, quickPicks, showDue, toInput } from "./format";
+import { beforeLabel, clock, dayKey, dayTitle, doneDayTitle, fromInput, quickPicks, showDue, toInput, untilLabel, WEEKDAYS_MON, weekdayIndex } from "./format";
 import { Icon, type IconName } from "./icons";
 import { disablePush, enablePush, pushState, type PushState } from "./push";
 import {
-  addList, addTask, type Changes, closeTask, commandAnswer, doneTasks, runPlan, showingCalendar, showingSettings, editing, found, groups, listFilter, logout, managingLists, me,
+  addList, addTask, type Changes, closeTask, commandAnswer, doneMore, doneTasks, loadMoreDone, runPlan, snoozeTask, snoozing, showingCalendar, showingSettings, editing, found, groups, listFilter, logout, managingLists, me,
   myDay, now, shareList,
   offline, openTasks, query, reopenTask, search, type Tab, week,
   saveTask, showTab, showToast, start, tab, toast,
@@ -205,6 +205,7 @@ function Main() {
       {commandAnswer.value && <CommandSheet />}
       {showingCalendar.value && <CalendarSheet />}
       {showingSettings.value && <SettingsSheet />}
+      {snoozing.value && <SnoozeSheet />}
       {editing.value && <EditSheet key={editing.value.task.id} task={editing.value.task} askWhen={editing.value.askWhen} />}
       {toast.value && (
         <div class={`toast ${toast.value.undo ? "with-action" : ""}`} role="status">
@@ -630,6 +631,24 @@ function OpenList() {
   );
 }
 
+/** Later, from the list: for an overdue task of mine. */
+function SnoozeSheet() {
+  const task = snoozing.value!;
+  return (
+    <Sheet title="Отложить" icon="alarm" onClose={() => (snoozing.value = null)}>
+      <button class="button ghost" onClick={() => snoozeTask(task, { minutes: 15 })}>
+        +15 минут
+      </button>
+      <button class="button ghost" onClick={() => snoozeTask(task, { minutes: 60 })}>
+        +1 час
+      </button>
+      <button class="button ghost" onClick={() => snoozeTask(task, { tomorrow: true })}>
+        Завтра в это же время
+      </button>
+    </Sheet>
+  );
+}
+
 /** The circle's tick, drawn when the task is done. */
 function Tick() {
   return (
@@ -651,6 +670,8 @@ function TaskRow({ task }: { task: Task }) {
   const done = task.checklist.filter((i) => i.done).length;
   // Under a day of the week the date is in the title already.
   const timeOnly = tab.value === "week" && !query.value.trim() && !overdue;
+  // Snoozed: overdue, no reminders sent yet, the next one still ahead.
+  const snoozedTill = overdue && task.nags === 0 && task.next_at != null && task.next_at > now.value ? task.next_at : null;
 
   function complete() {
     if (closing) return;
@@ -660,7 +681,7 @@ function TaskRow({ task }: { task: Task }) {
   }
 
   return (
-    <li class={`task ${closing ? "closing" : ""} ${overdue ? "overdue" : ""}`}>
+    <li class={`task ${closing ? "closing" : ""} ${overdue && snoozedTill === null ? "overdue" : ""}`}>
       <div class="task-in">
         <button class="check" aria-label="Готово" onClick={complete}>
           <Tick />
@@ -668,11 +689,24 @@ function TaskRow({ task }: { task: Task }) {
         <button class="body" onClick={() => (editing.value = { task, askWhen: false })}>
           <span class="text">{task.text}</span>
           <span class="meta">
-            {task.due_at !== null && (
+            {/* Snoozed: it's handled for now, so no red — just when it comes back. */}
+            {snoozedTill !== null && (
+              <span class="m">
+                <Icon name="alarm" />
+                отложено до {untilLabel(snoozedTill, now.value)}
+              </span>
+            )}
+            {task.due_at !== null && snoozedTill === null && (
               <span class={`m when ${overdue ? "alert" : ""}`}>
                 <Icon name={overdue && task.nags > 0 ? "bell" : "clock"} />
                 {timeOnly ? clock(task.due_at) : showDue(task.due_at, now.value)}
                 {overdue && task.nags > 0 && " · напоминаю"}
+              </span>
+            )}
+            {task.due_at !== null && !overdue && (task.remind_before ?? 0) > 0 && (
+              <span class="m" title="Напомню заранее">
+                <Icon name="bell" />
+                {beforeLabel(task.remind_before)}
               </span>
             )}
             {task.due_at === null && task.someday && !grouped && (
@@ -690,7 +724,7 @@ function TaskRow({ task }: { task: Task }) {
             {task.repeat && (
               <span class="m">
                 <Icon name="repeat" />
-                {repeatLabel(task.repeat, task.repeat_every)}
+                {repeatLabel(task.repeat, task.repeat_every, task.repeat_days ?? [])}
               </span>
             )}
             {task.owner_id === myId && task.assignee_id !== myId ? (
@@ -727,6 +761,11 @@ function TaskRow({ task }: { task: Task }) {
           <span class="star" title="Важно">
             <Icon name="star" filled />
           </span>
+        )}
+        {overdue && task.assignee_id === myId && (
+          <button class={`icon-button small snooze ${snoozedTill !== null ? "quiet" : ""}`} title="Отложить" aria-label="Отложить" onClick={() => (snoozing.value = task)}>
+            <Icon name="alarm" />
+          </button>
         )}
       </div>
     </li>
@@ -797,6 +836,13 @@ function DoneList() {
           </ul>
         </section>
       ))}
+      {doneMore.value && (
+        <div class="more">
+          <button class="button ghost" onClick={loadMoreDone}>
+            Показать ещё
+          </button>
+        </div>
+      )}
     </>
   );
 }
@@ -839,11 +885,16 @@ function AddBar() {
   );
 }
 
+/** Minutes before the time: the usual choices for "Напомнить". */
+const BEFORE_PICKS = [0, 10, 30, 60, 1440];
+
 function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
   const [text, setText] = useState(task.text);
   const [due, setDue] = useState<number | null>(task.due_at);
   const [repeat, setRepeat] = useState<Repeat | null>(task.repeat);
   const [every, setEvery] = useState(task.repeat_every || 1);
+  const [days, setDays] = useState<number[]>(task.repeat_days ?? []);
+  const [before, setBefore] = useState(task.remind_before ?? 0);
   const [assignee, setAssignee] = useState(task.assignee_id);
   const [inList, setInList] = useState<number | null>(task.list_id);
   const [someday, setSomeday] = useState(task.someday);
@@ -878,6 +929,16 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
     if (ts === null) setRepeat(null);
   }
 
+  // Two days or more: "по вт, чт", every week; one day is just weekly.
+  const onDays = due !== null && repeat === "weekly" && days.length >= 2;
+
+  function toggleDay(d: number) {
+    let next = days.includes(d) ? days.filter((x) => x !== d) : [...days, d];
+    // The first tap: the due date's own weekday too, so the first time fits the pattern.
+    if (days.length === 0 && due !== null && !next.includes(weekdayIndex(due))) next.push(weekdayIndex(due));
+    setDays(next.sort((a, b) => a - b));
+  }
+
   async function newList() {
     const name = prompt("Название нового списка");
     if (!name?.trim()) return;
@@ -892,7 +953,12 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
     if (text.trim() !== task.text) changes.text = text.trim();
     if (due !== task.due_at) changes.due_at = due;
     if (repeat !== task.repeat) changes.repeat = due === null ? null : repeat;
-    if (repeat && every !== task.repeat_every) changes.repeat_every = every;
+    const sendEvery = onDays ? 1 : every;
+    if (repeat && sendEvery !== task.repeat_every) changes.repeat_every = sendEvery;
+    const sendDays = onDays ? days : [];
+    if (JSON.stringify(sendDays) !== JSON.stringify(task.repeat_days ?? [])) changes.repeat_days = sendDays;
+    const sendBefore = due === null ? 0 : before;
+    if (sendBefore !== (task.remind_before ?? 0)) changes.remind_before = sendBefore;
     if (assignee !== task.assignee_id) changes.assignee_id = assignee;
     if (inList !== task.list_id) changes.list_id = inList;
     if (due === null && someday !== task.someday) changes.someday = someday;
@@ -965,6 +1031,28 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
           />
         </label>
         <div class="group-title sub">
+          <Icon name="bell" />
+          Напомнить
+        </div>
+        <div class="chips">
+          {BEFORE_PICKS.map((m) => (
+            <button key={m} class={chip(before === m)} aria-pressed={before === m} onClick={() => setBefore(m)} disabled={busy || due === null}>
+              {m === 0 ? "Вовремя" : beforeLabel(m)}
+            </button>
+          ))}
+          {/* The AI can set any lead time: keep it on offer. */}
+          {!BEFORE_PICKS.includes(task.remind_before ?? 0) && (
+            <button
+              class={chip(before === task.remind_before)}
+              aria-pressed={before === task.remind_before}
+              onClick={() => setBefore(task.remind_before)}
+              disabled={busy || due === null}
+            >
+              {beforeLabel(task.remind_before)}
+            </button>
+          )}
+        </div>
+        <div class="group-title sub">
           <Icon name="repeat" />
           Повторять
         </div>
@@ -975,7 +1063,17 @@ function EditSheet({ task, askWhen }: { task: Task; askWhen: boolean }) {
             </button>
           ))}
         </div>
-        {repeat && repeat !== "weekdays" && (
+        {repeat === "weekly" && due !== null && (
+          <div class="chips days">
+            {WEEKDAYS_MON.map((name, d) => (
+              <button key={d} class={chip(days.includes(d))} aria-pressed={days.includes(d)} onClick={() => toggleDay(d)} disabled={busy}>
+                {name}
+              </button>
+            ))}
+          </div>
+        )}
+        {onDays && <p class="muted small">{repeatLabel("weekly", 1, days)}</p>}
+        {repeat && repeat !== "weekdays" && !onDays && (
           <div class="row every">
             <span class="muted small">Раз в</span>
             <button class="icon-button small" aria-label="Чаще" onClick={() => setEvery(Math.max(1, every - 1))} disabled={busy || every <= 1}>

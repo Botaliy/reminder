@@ -1,6 +1,8 @@
 // Times on the page are in the device's own time zone; the server keeps unix seconds.
 
 const WEEKDAYS = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
+/** Monday first, like the server's repeat_days (0 = Monday). */
+export const WEEKDAYS_MON = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"];
 const MONTHS = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
 
 export const EVENING_HOUR = 19;
@@ -82,4 +84,22 @@ export function toInput(ts: number): string {
 export function fromInput(value: string): number | null {
   const ms = new Date(value).getTime();
   return Number.isNaN(ms) ? null : Math.floor(ms / 1000);
+}
+
+/** The weekday of ts as the server counts it: 0 = Monday … 6 = Sunday. */
+export function weekdayIndex(ts: number): number {
+  return (date(ts).getDay() + 6) % 7;
+}
+
+/** "за 10 мин", "за 1 ч 30 мин", "за 2 д": how long before the time a reminder comes. */
+export function beforeLabel(minutes: number): string {
+  if (minutes >= 1440 && minutes % 1440 === 0) return `за ${minutes / 1440} д`;
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return `за ${[h && `${h} ч`, m && `${m} мин`].filter(Boolean).join(" ")}`;
+}
+
+/** "15:00" today, "завтра, 09:00" on another day: the end of a snooze. */
+export function untilLabel(ts: number, now: number): string {
+  return dayDiff(ts, now) === 0 ? clock(ts) : showDue(ts, now);
 }

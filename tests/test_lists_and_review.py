@@ -98,7 +98,7 @@ def test_someday_button_and_inbox_button(store, settings):
 
 def test_a_time_clears_someday(store):
     task = store.add(ME, ME, "x", None, NOW, someday=True)
-    store.set_due(task.id, ts("2026-12-01 10:00"))
+    store.set_due(task.id, ts("2026-12-01 10:00"), NOW)
     assert store.get(task.id).someday == 0
 
 

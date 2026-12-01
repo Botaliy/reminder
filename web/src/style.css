@@ -1368,3 +1368,27 @@ main {
   letter-spacing: 0.18em;
   font-weight: 600;
 }
+.task-in .snooze {
+  align-self: center;
+  margin-left: -4px;
+  color: var(--alert);
+}
+.task-in .snooze.quiet {
+  color: var(--muted);
+}
+/* Seven equal cells: the week stays on one line on any phone. */
+.chips.days {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 6px;
+  margin-top: 10px;
+}
+.chips.days .chip {
+  padding: 0;
+  justify-content: center;
+}
+.more {
+  display: flex;
+  justify-content: center;
+  margin: 4px 0 16px;
+}

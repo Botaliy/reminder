@@ -95,8 +95,28 @@ _UNITS = {"daily": ("день", "дня", "дней"), "weekly": ("неделю"
           "monthly": ("месяц", "месяца", "месяцев"), "yearly": ("год", "года", "лет")}
 
 
-def repeat_label(repeat: str, every: int = 1) -> str:
-    """"каждую неделю", "каждые 2 недели", "каждые 5 лет"."""
+def mask_of(days: list[int]) -> int:
+    """Weekdays (0 = Monday) as bits: [1, 3] -> 0b1010."""
+    return sum(1 << d for d in set(days) if 0 <= d <= 6)
+
+
+def mask_days(mask: int) -> list[int]:
+    return [d for d in range(7) if mask >> d & 1]
+
+
+def before_label(minutes: int) -> str:
+    """"за 10 мин", "за 1 ч 30 мин", "за 2 д" (days only when whole)."""
+    if minutes >= 1440 and minutes % 1440 == 0:
+        return f"за {minutes // 1440} д"
+    hours, rest = divmod(minutes, 60)
+    parts = ([f"{hours} ч"] if hours else []) + ([f"{rest} мин"] if rest else [])
+    return "за " + " ".join(parts)
+
+
+def repeat_label(repeat: str, every: int = 1, mask: int = 0) -> str:
+    """"каждую неделю", "каждые 2 недели", "каждые 5 лет", "по вт, чт"."""
+    if repeat == "weekly" and mask:
+        return "по " + ", ".join(WEEKDAYS[d] for d in mask_days(mask))
     if every <= 1 or repeat not in _UNITS:
         return REPEAT_LABELS.get(repeat, "")
     one, few, many = _UNITS[repeat]
@@ -108,7 +128,13 @@ def repeat_label(repeat: str, every: int = 1) -> str:
     return f"{'каждую' if repeat == 'weekly' else 'каждый'} {every} {form}"
 
 
-def _step(moment: datetime.datetime, repeat: str, anchor_day: int) -> datetime.datetime:
+def _step(moment: datetime.datetime, repeat: str, anchor_day: int, mask: int = 0) -> datetime.datetime:
+    if repeat == "weekly" and mask & 0x7F:
+        # "по вторникам и четвергам": the next day that is one of them.
+        moment += datetime.timedelta(days=1)
+        while not mask >> moment.weekday() & 1:
+            moment += datetime.timedelta(days=1)
+        return moment
     if repeat == "daily":
         return moment + datetime.timedelta(days=1)
     if repeat == "weekdays":
@@ -132,19 +158,19 @@ def _step(moment: datetime.datetime, repeat: str, anchor_day: int) -> datetime.d
 
 
 def next_occurrence(
-    due_at: int, repeat: str, tz: ZoneInfo, after: int, day: int | None = None, every: int = 1,
+    due_at: int, repeat: str, tz: ZoneInfo, after: int, day: int | None = None, every: int = 1, mask: int = 0,
 ) -> int:
     """The repeat's first time later than `after`, at the same wall-clock time
     as due_at (10:00 stays 10:00 across daylight saving). day: for monthly,
     the day of the month it's meant for, when due_at was moved to a short
-    month's last day."""
+    month's last day. mask: weekly on these weekdays (bit 0 = Monday)."""
     start = local(due_at, tz)
     anchor = day or start.day
     # Wall time without the zone: stepping by days must not drift an hour at DST.
     moment = start.replace(tzinfo=None)
     for _ in range(5000):  # ~13 years of days: plenty, and never an endless loop
-        for _ in range(max(1, every)):
-            moment = _step(moment, repeat, anchor)
+        for _ in range(1 if mask else max(1, every)):
+            moment = _step(moment, repeat, anchor, mask)
         ts = to_ts(moment.replace(tzinfo=tz))
         if ts > after:
             return ts
