@@ -85,6 +85,9 @@ html:has(.sheet-backdrop) {
   overflow: hidden;
 }
 
+/* A quick second tap is a second tap, not a zoom (pinch still zooms). */
+*, *::before, *::after { touch-action: manipulation; }
+
 button {
   font: inherit;
   color: inherit;
