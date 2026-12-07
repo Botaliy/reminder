@@ -92,6 +92,13 @@ CSP = (
 DIST = Path(__file__).resolve().parent.parent / "web" / "dist"
 # Items added to a list at once (POST /api/lists/{id}/items).
 MAX_ITEMS_AT_ONCE = 30
+# «Купленное» shows what was ticked off in the last day (until «Убрать купленное»);
+# suggestions come from what went into the list in the last half year.
+BOUGHT_SECONDS = 24 * 3600
+SUGGEST_SECONDS = 180 * 24 * 3600
+# Items added offline carry a key: sent again (the answer got lost), they aren't added twice.
+ITEM_KEYS_SECONDS = 24 * 3600
+MAX_ITEM_KEY = 64
 # An open /api/events stream says this every so often: proxies drop idle connections.
 PING_SECONDS = 25
 
@@ -384,6 +391,9 @@ def build_app(
         store.set_list_quick(lst["id"], user_id, data["on"])
         return web.json_response({"lists": store.lists_of(user_id, now())})
 
+    # (user, key) -> (list, the task ids, when): see ITEM_KEYS_SECONDS.
+    item_keys: dict[tuple[int, str], tuple[int, list[int], int]] = {}
+
     async def add_items(request: web.Request) -> web.Response:
         """{"texts": ["молоко", "хлеб"]}: tasks without a time in this list, as
         they are (no AI); the others in a shared list hear once."""
@@ -395,9 +405,28 @@ def build_app(
         cleaned = [text for text in map(clean_text, texts) if text]
         if not cleaned:
             return error(400, "Пустой список")
+        key = data.get("key")
+        if key is not None and (not isinstance(key, str) or not 0 < len(key) <= MAX_ITEM_KEY):
+            return error(400, "Странный ключ")
+        for old in [k for k, (_, _, at) in item_keys.items() if at < now() - ITEM_KEYS_SECONDS]:
+            del item_keys[old]
+        if key is not None and (user_id, key) in item_keys:
+            # Sent again from the outbox: the same items, as they are now.
+            ids = item_keys[(user_id, key)][1]
+            again = [task for task in map(store.get, ids) if task is not None]
+            return web.json_response({"tasks": tasks_json(again)}, status=200)
         tasks = [store.add(user_id, user_id, text, None, now(), list_id=lst["id"]) for text in cleaned]
+        if key is not None:
+            item_keys[(user_id, key)] = (lst["id"], [task.id for task in tasks], now())
         await created_all(tg, settings, tasks, now(), store)
         return web.json_response({"tasks": tasks_json(tasks)}, status=201)
+
+    async def clear_bought(request: web.Request) -> web.Response:
+        """«Убрать купленное»: what's ticked off so far leaves the list's «Купленное»."""
+        await body(request)
+        lst = my_list(request)
+        store.clear_bought(lst["id"], now())
+        return web.json_response({"ok": True})
 
     async def list_tasks(request: web.Request) -> web.Response:
         """Open: mine and the ones I asked others for; done: either."""
@@ -416,7 +445,13 @@ def build_app(
             tasks = store.open_for(user_id) + store.open_asked_by(user_id) + store.open_shared(user_id)
             # For "Сделано N из M" in «Мой день»: the person's own today.
             done_today = store.done_since(user_id, at_hour(now(), tz_of(store, settings, user_id), 0))
-            return web.json_response({"tasks": tasks_json(tasks), "now": now(), "done_today": done_today})
+            # The «перечни»: what's been ticked off lately, and what usually goes in.
+            quick = [lst["id"] for lst in store.lists_of(user_id, now()) if lst["quick"]]
+            return web.json_response({
+                "tasks": tasks_json(tasks), "now": now(), "done_today": done_today,
+                "bought": tasks_json(store.bought(quick, now() - BOUGHT_SECONDS)),
+                "suggest": {str(list_id): store.frequent(list_id, now() - SUGGEST_SECONDS) for list_id in quick},
+            })
         return web.json_response({"tasks": tasks_json(tasks), "now": now()})
 
     async def add_task(request: web.Request) -> web.Response:
@@ -782,6 +817,7 @@ def build_app(
         web.post("/api/lists/{list_id}/share", share_list),
         web.post("/api/lists/{list_id}/quick", quick_list),
         web.post("/api/lists/{list_id}/items", add_items),
+        web.post("/api/lists/{list_id}/clear", clear_bought),
         web.get("/api/events", events),
         web.post("/api/push/subscribe", subscribe),
         web.post("/api/push/unsubscribe", unsubscribe),

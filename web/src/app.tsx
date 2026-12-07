@@ -1,6 +1,6 @@
 import { useEffect } from "preact/hooks";
 import { Icon } from "./icons";
-import { commandAnswer, snoozing, showingCalendar, showingSettings, editing, logout, managingLists, me, myDay, now, offline, openTasks, query, refreshSoon, search, type Tab, showTab, tab, toast } from "./state";
+import { commandAnswer, flush, outbox, snoozing, showingCalendar, showingSettings, editing, logout, managingLists, me, myDay, now, offline, openTasks, query, refreshSoon, search, type Tab, showTab, tab, toast } from "./state";
 import { liveStream } from "./live";
 import { tgInitData } from "./telegram";
 import { Login } from "./components/Login";
@@ -30,9 +30,13 @@ function Main() {
       void showTab(tab.value, true);
     };
     document.addEventListener("visibilitychange", onVisible);
+    // The network is back: what was ticked offline goes to the server.
+    const onOnline = () => void flush().then(() => showTab(tab.value, true));
+    window.addEventListener("online", onOnline);
     const timer = setInterval(() => document.visibilityState === "visible" && void showTab(tab.value, true), 60_000);
     return () => {
       document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("online", onOnline);
       clearInterval(timer);
       live.close();
     };
@@ -80,7 +84,9 @@ function Main() {
       {offline.value && (
         <div class="offline" role="status">
           <Icon name="cloudOff" />
-          Нет связи — показываю, что было в прошлый раз
+          {outbox.value.length > 0
+            ? `Нет связи — изменений ждут отправки: ${outbox.value.length}`
+            : "Нет связи — показываю, что было в прошлый раз"}
         </div>
       )}
       <TravelBanner />

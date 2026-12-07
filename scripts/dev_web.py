@@ -59,6 +59,13 @@ async def main() -> None:
     store.add(ME, ME, "Купить фильтр для воды", None, now, list_id=shop)
     for item in ("Молоко", "Хлеб"):
         store.add(ME, ME, item, None, now, list_id=shop)
+    # Past trips: suggestions while typing; one bought this morning, in «Купленное».
+    for days, items in ((9, ("Молоко", "Яйца", "Сыр", "Бананы")), (5, ("Молоко", "Яйца", "Кофе")), (2, ("Молоко", "Бананы"))):
+        for item in items:
+            old = store.add(ME, ME, item, None, now - days * 86400, list_id=shop)
+            store.finish(old.id, "done", now - days * 86400 + 3600, by=ME)
+    bought = store.add(ME, ME, "Огурцы", None, now - 7200, list_id=shop)
+    store.finish(bought.id, "done", now - 3600, by=WIFE)
     store.add(ME, ME, "Научиться играть на гитаре", None, now, someday=True)
     store.add(ME, ME, "Починить кран", at_hour(now, tz, 18, days=2), now, list_id=home)
     store.share_list(shop, ME, WIFE)

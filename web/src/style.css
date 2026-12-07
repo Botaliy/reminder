@@ -159,6 +159,10 @@ h1 {
 .app.in-telegram {
   padding-top: 12px;
 }
+/* Room for the suggestions above the composer. */
+.app:has(.chips.suggest) {
+  padding-bottom: calc(env(safe-area-inset-bottom) + 160px);
+}
 @media (min-width: 720px) {
   .app {
     padding-top: 44px;
@@ -602,6 +606,16 @@ main {
 .swipe.left.armed {
   background: color-mix(in srgb, var(--warm) 32%, var(--card));
 }
+/* Left on an item of a «перечень»: delete. */
+.swipe.left.delete {
+  background: color-mix(in srgb, var(--alert) 14%, var(--card));
+}
+.swipe.left.delete .icon {
+  color: var(--alert);
+}
+.swipe.left.delete.armed {
+  background: color-mix(in srgb, var(--alert) 32%, var(--card));
+}
 .swipe.armed .icon {
   transform: scale(1.2);
 }
@@ -848,6 +862,16 @@ main {
   opacity: 0.6;
 }
 
+/* «Купленное» under a «перечень». */
+.block.bought {
+  margin-top: 22px;
+}
+.block-action {
+  margin-left: auto;
+  min-height: 0;
+  font-size: 14px;
+}
+
 /* --- the add bar: a composer at the bottom, by the thumb ---------------------- */
 
 .add {
@@ -861,6 +885,26 @@ main {
   padding: 20px 12px calc(env(safe-area-inset-bottom) + 12px);
   background: linear-gradient(to top, var(--bg) 60%, color-mix(in srgb, var(--bg) 0%, transparent));
   pointer-events: none;
+}
+/* What usually goes into the «перечень», above the composer: a tap adds it. */
+.chips.suggest {
+  pointer-events: auto;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  margin: 0 -12px 10px;
+  padding: 4px 12px;
+  scrollbar-width: none;
+}
+.chips.suggest::-webkit-scrollbar {
+  display: none;
+}
+.chips.suggest .chip {
+  flex: none;
+  background: var(--card);
+  box-shadow: var(--shadow-card);
+}
+.chips.suggest .chip .icon {
+  color: var(--accent);
 }
 .composer {
   pointer-events: auto;

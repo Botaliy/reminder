@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS lists (
     name       TEXT    NOT NULL,
     created_at INTEGER NOT NULL,
     quick      INTEGER NOT NULL DEFAULT 0,  -- a «перечень»: things to tick, no time, no "when?"
+    cleared_at INTEGER NOT NULL DEFAULT 0,  -- «Убрать купленное»: items ticked before this aren't shown
     UNIQUE (owner_id, name COLLATE NOCASE)
 );
 -- Who else a list is shared with: they see its tasks and can tick them off.
@@ -163,6 +164,7 @@ MIGRATIONS = [
     ("tasks", "remind_before", "INTEGER NOT NULL DEFAULT 0"),
     ("tasks", "repeat_mask", "INTEGER NOT NULL DEFAULT 0"),
     ("lists", "quick", "INTEGER NOT NULL DEFAULT 0"),
+    ("lists", "cleared_at", "INTEGER NOT NULL DEFAULT 0"),
     ("user_settings", "evening_hour", "INTEGER"),
     ("user_settings", "tz", "TEXT"),
 ]
@@ -174,6 +176,9 @@ DEFAULT_LISTS = ("Работа", "Дом", "Покупки", "Личное")
 # A list by this name starts as a «перечень» (quick: no time, no "when?").
 QUICK_BY_DEFAULT = "покупки"
 MAX_LISTS = 30
+# «Купленное» under a «перечень» shows at most this many; suggestions, this many.
+MAX_BOUGHT = 100
+MAX_SUGGESTIONS = 40
 MAX_LIST_NAME = 40
 # The weekly review also brings up timed tasks this long overdue.
 STALE_SECONDS = 24 * 3600
@@ -637,6 +642,40 @@ class Store:
         """Only the owner makes a list a «перечень» or an ordinary one again."""
         cur = self.db.execute("UPDATE lists SET quick = ? WHERE id = ? AND owner_id = ?", (int(on), list_id, by))
         return cur.rowcount > 0
+
+    def bought(self, list_ids: list[int], since: int) -> list[Task]:
+        """Items ticked off in these «перечни» since then and since each list
+        was last cleared, the latest first: «Купленное» under the list."""
+        if not list_ids:
+            return []
+        rows = self.db.execute(
+            f"""SELECT t.* FROM tasks t JOIN lists l ON l.id = t.list_id
+                WHERE t.list_id IN ({", ".join("?" * len(list_ids))}) AND t.status = ? AND t.copy_of IS NULL
+                    AND t.due_at IS NULL AND t.done_at >= ? AND t.done_at > l.cleared_at
+                ORDER BY t.done_at DESC, t.id DESC LIMIT ?""",
+            (*list_ids, DONE, since, MAX_BOUGHT),
+        )
+        return [self._task(r) for r in rows]
+
+    def clear_bought(self, list_id: int, now: int) -> None:
+        self.db.execute("UPDATE lists SET cleared_at = ? WHERE id = ?", (now, list_id))
+
+    def frequent(self, list_id: int, since: int, limit: int = MAX_SUGGESTIONS) -> list[str]:
+        """What goes into a «перечень» most often (ticked or still open, not
+        deleted), the latest spelling of each: suggestions while typing."""
+        rows = self.db.execute(
+            """SELECT text FROM tasks WHERE list_id = ? AND status != ? AND due_at IS NULL AND created_at >= ?
+               ORDER BY id DESC LIMIT 2000""",
+            (list_id, CANCELLED, since),
+        )
+        counts: dict[str, int] = {}
+        spelling: dict[str, str] = {}
+        for (text,) in rows:
+            key = text.casefold()
+            counts[key] = counts.get(key, 0) + 1
+            spelling.setdefault(key, text)
+        top = sorted(counts, key=lambda k: -counts[k])[:limit]
+        return [spelling[k] for k in top]
 
     def quick_list_ids(self) -> set[int]:
         return {row[0] for row in self.db.execute("SELECT id FROM lists WHERE quick = 1")}

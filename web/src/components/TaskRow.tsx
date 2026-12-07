@@ -3,7 +3,7 @@ import { useState } from "preact/hooks";
 import { repeatLabel, type Task } from "../api";
 import { beforeLabel, clock, dayKey, showDue, untilLabel } from "../format";
 import { Icon } from "../icons";
-import { closeTask, snoozing, editing, isQuick, listFilter, me, now, query, tab } from "../state";
+import { closeTask, snoozing, editing, isQuick, listFilter, me, now, query, showToast, tab } from "../state";
 import { Tick, personName } from "./ui";
 import { useSwipe } from "./useSwipe";
 
@@ -34,22 +34,36 @@ export function TaskRow({ task }: { task: Task }) {
     setTimeout(() => closeTask(task, "done"), CLOSING_MS);
   }
 
-  // Right: done, as the circle; left: snooze, only where the snooze button is.
-  const swipe = useSwipe({ onRight: complete, onLeft: canSnooze ? () => (snoozing.value = task) : null, disabled: closing });
+  function remove() {
+    if (closing) return;
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return void closeTask(task, "delete");
+    setClosing(true);
+    setTimeout(() => closeTask(task, "delete"), CLOSING_MS);
+  }
+
+  // Right: done, as the circle; left: snooze where the snooze button is, delete for an item of a «перечень».
+  const onLeft = canSnooze ? () => (snoozing.value = task) : compact ? remove : null;
+  const swipe = useSwipe({ onRight: complete, onLeft, disabled: closing });
 
   return (
     <li class={`task ${compact ? "compact" : ""} ${closing ? "closing" : ""} ${overdue && snoozedTill === null ? "overdue" : ""} ${swipe.side ? "swiping" : ""}`}>
       {swipe.side && (
-        <span class={`swipe ${swipe.side} ${swipe.armed ? "armed" : ""}`} aria-hidden="true">
-          <Icon name={swipe.side === "right" ? "check" : "alarm"} />
-          {swipe.side === "right" ? "Готово" : "Отложить"}
+        <span class={`swipe ${swipe.side} ${swipe.side === "left" && !canSnooze ? "delete" : ""} ${swipe.armed ? "armed" : ""}`} aria-hidden="true">
+          <Icon name={swipe.side === "right" ? "check" : canSnooze ? "alarm" : "trash"} />
+          {swipe.side === "right" ? "Готово" : canSnooze ? "Отложить" : "Удалить"}
         </span>
       )}
       <div class="task-in" ref={swipe.ref} {...swipe.handlers}>
         <button class="check" aria-label="Готово" onClick={complete}>
           <Tick />
         </button>
-        <button class="body" onClick={() => (editing.value = { task, askWhen: false })}>
+        <button
+          class="body"
+          onClick={() =>
+            // Added offline, not on the server yet: nothing there to edit.
+            task.id < 0 ? showToast("Пункт ещё не сохранён — откроется, когда будет связь") : (editing.value = { task, askWhen: false })
+          }
+        >
           <span class="text">{task.text}</span>
           {compact ? (
             <span class="meta">
@@ -152,13 +166,32 @@ export function TaskRow({ task }: { task: Task }) {
   );
 }
 
-export function DoneRow({ task, when, who, children }: { task: Task; when: string | null | 0; who?: string; children?: ComponentChildren }) {
+export function DoneRow({
+  task,
+  when,
+  who,
+  onTick,
+  children,
+}: {
+  task: Task;
+  when: string | null | 0;
+  who?: string;
+  /** The circle takes the tick back (an item of «Купленное»). */
+  onTick?: () => void;
+  children?: ComponentChildren;
+}) {
   return (
     <li class="task done">
       <div class="task-in">
-        <span class="check checked">
-          <Tick />
-        </span>
+        {onTick ? (
+          <button class="check checked" aria-label="Вернуть в список" onClick={onTick}>
+            <Tick />
+          </button>
+        ) : (
+          <span class="check checked">
+            <Tick />
+          </span>
+        )}
         <span class="body">
           <span class="text">{task.text}</span>
           {(when || who) && (

@@ -1,14 +1,24 @@
 import { computed, signal } from "@preact/signals";
 import { api, ApiError, type ChecklistItem, type List, type Me, type Prefs, type Repeat, type Task } from "./api";
 import { atHour, dayKey, showDue, untilLabel } from "./format";
+import { applyAll, applyOp, newKey, squash, tempId, remap, type Ctx, type Op } from "./outbox";
 import { haptic } from "./telegram";
 
 const SNAPSHOT_KEY = "reminders:tasks";
 const ME_KEY = "reminders:me";
+const BOUGHT_KEY = "reminders:bought";
+const SUGGEST_KEY = "reminders:suggest";
+const OUTBOX_KEY = "reminders:outbox";
 
 /** undefined: still finding out; null: needs to log in. */
 export const me = signal<Me | null | undefined>(undefined);
-export const openTasks = signal<Task[]>(loadSnapshot());
+export const openTasks = signal<Task[]>(loadJson(SNAPSHOT_KEY, []));
+/** «Купленное»: items of the «перечни» ticked off lately, latest first. */
+export const bought = signal<Task[]>(loadJson(BOUGHT_KEY, []));
+/** What usually goes into each «перечень», by list id: suggestions while typing. */
+export const suggest = signal<Record<string, string[]>>(loadJson(SUGGEST_KEY, {}));
+/** Changes to the «перечни» not yet taken by the server (made offline, or on their way). */
+export const outbox = signal<Op[]>(loadJson(OUTBOX_KEY, []));
 export const doneTasks = signal<Task[]>([]);
 /** The server has older done tasks than those loaded. */
 export const doneMore = signal(false);
@@ -47,11 +57,19 @@ export function nowSeconds(): number {
   return Math.floor(Date.now() / 1000);
 }
 
-function loadSnapshot(): Task[] {
+function loadJson<T>(key: string, empty: T): T {
   try {
-    return JSON.parse(localStorage.getItem(SNAPSHOT_KEY) ?? "[]");
+    return JSON.parse(localStorage.getItem(key) ?? "null") ?? empty;
   } catch {
-    return [];
+    return empty;
+  }
+}
+
+function keep(key: string, value: unknown): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Full or forbidden: it just won't survive a reload.
   }
 }
 
@@ -60,10 +78,139 @@ function setOpen(tasks: Task[]): void {
     (a, b) => (a.due_at === null ? 1 : 0) - (b.due_at === null ? 1 : 0) || (a.due_at ?? 0) - (b.due_at ?? 0) || a.id - b.id,
   );
   openTasks.value = sorted;
-  localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(sorted));
+  keep(SNAPSHOT_KEY, sorted);
+}
+
+function setBought(tasks: Task[]): void {
+  bought.value = tasks;
+  keep(BOUGHT_KEY, tasks);
+}
+
+function setOutbox(ops: Op[]): void {
+  outbox.value = ops;
+  keep(OUTBOX_KEY, ops);
+}
+
+// --- the «перечни», offline first ----------------------------------------
+
+/** An item of a «перечень» (no time): its changes go through the outbox. */
+export const isItem = (task: Task) => isQuick(task) && task.due_at === null;
+
+function ctx(): Ctx {
+  return { me: me.value?.id ?? 0, now: nowSeconds(), listName: (id) => me.value?.lists.find((l) => l.id === id)?.name ?? null };
+}
+
+/** Stand-in ids the server has since given real ones to (an undo may still hold the old one). */
+const realIds = new Map<number, number>();
+let sending: Op | null = null;
+
+/** Applied here at once, sent when the server can be reached. */
+function enqueue(op: Op): void {
+  if (op.kind !== "add" && op.kind !== "clear" && realIds.has(op.id)) {
+    const id = realIds.get(op.id)!;
+    op = op.kind === "reopen" ? { ...op, id, task: { ...op.task, id } } : { ...op, id };
+  }
+  if (op.kind === "reopen" && op.id < 0 && op.task.list_id !== null) {
+    // Undoing the delete of an item the server never got: it's to be added after all.
+    const id = op.id;
+    const queued = [sending, ...outbox.value].some((o) => o?.kind === "add" && o.ids.includes(id));
+    if (!queued) op = { kind: "add", key: newKey(), list_id: op.task.list_id, texts: [op.task.text], ids: [id] };
+  }
+  const shelf = applyOp({ open: openTasks.value, bought: bought.value }, op, ctx());
+  setOpen(shelf.open);
+  setBought(shelf.bought);
+  // The one on its way stays as it is.
+  const ops = [...outbox.value, op];
+  setOutbox(sending && ops[0] === sending ? [ops[0], ...squash(ops.slice(1))] : squash(ops));
+  void flush();
+}
+
+let flushing: Promise<void> | null = null;
+
+/** Sends the outbox, one change at a time; stops where the network is gone. */
+export function flush(): Promise<void> {
+  flushing ??= sendAll().finally(() => (flushing = null));
+  return flushing;
+}
+
+async function sendOne(op: Op): Promise<number[]> {
+  switch (op.kind) {
+    case "add": {
+      const { tasks } = await change<{ tasks: Task[] }>("POST", `lists/${op.list_id}/items`, { texts: op.texts, key: op.key });
+      return tasks.map((t) => t.id);
+    }
+    case "clear":
+      await change("POST", `lists/${op.list_id}/clear`);
+      return [];
+    default:
+      await change("POST", `tasks/${op.id}/${op.kind}`);
+      return [];
+  }
+}
+
+async function sendAll(): Promise<void> {
+  let sent = false;
+  while (outbox.value.length > 0 && me.value) {
+    const op = outbox.value[0];
+    sending = op;
+    let real: number[] = [];
+    try {
+      real = await sendOne(op);
+      sent = true;
+      offline.value = false;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 0) {
+        offline.value = true;
+        break;
+      }
+      if (error instanceof ApiError && error.status === 401) {
+        me.value = null;
+        break;
+      }
+      // Refused (already gone, not allowed): dropped; the next refresh shows how it really is.
+      sent = true;
+      showToast(`Не сохранилось: ${error instanceof Error ? error.message : "ошибка"}`);
+    } finally {
+      sending = null;
+    }
+    let rest = outbox.value.slice(1);
+    if (op.kind === "add") {
+      rest = remap(rest, op.ids, real);
+      if (real.length === op.ids.length) {
+        op.ids.forEach((id, i) => realIds.set(id, real[i]));
+        const swap = (t: Task) => (realIds.has(t.id) ? { ...t, id: realIds.get(t.id)! } : t);
+        setOpen(openTasks.value.map(swap));
+        setBought(bought.value.map(swap));
+      }
+    }
+    setOutbox(rest);
+  }
+  if (sent) refreshSoon();
+}
+
+/** Items for a «перечень», as typed: no AI, no times. Saved here at once, sent when it can be. */
+export function addItems(list: List, texts: string[]): boolean {
+  enqueue({ kind: "add", key: newKey(), list_id: list.id, texts, ids: texts.map(() => tempId()) });
+  haptic("success");
+  return true;
+}
+
+/** An item of «Купленное» back into the list. */
+export function unbuy(task: Task): void {
+  toast.value = null;
+  enqueue({ kind: "reopen", id: task.id, task });
+  haptic("light");
+}
+
+/** «Убрать купленное». */
+export function clearBought(list: List): void {
+  enqueue({ kind: "clear", list_id: list.id });
 }
 
 const byStar = (a: Task, b: Task) => Number(b.important) - Number(a.important);
+
+/** Items in the order they were added; ones added offline (negative ids, counting down) after the saved ones. */
+export const byAdded = (a: Task, b: Task) => Number(a.id < 0) - Number(b.id < 0) || (a.id < 0 ? b.id - a.id : a.id - b.id);
 
 /** Mine, for today: due today or overdue, or planned for today (or a day before, still open). */
 export const myDay = computed(() => {
@@ -127,7 +274,7 @@ export const groups = computed(() => {
   }
   for (const g of result) g.tasks.sort(byStar);
   // Items in the order they were added, like a list on paper.
-  for (const g of quick.values()) g.tasks.sort((a, b) => a.id - b.id);
+  for (const g of quick.values()) g.tasks.sort(byAdded);
   return [...result.map((g) => ({ ...g, key: g.title })), ...quick.values()].filter((g) => g.tasks.length > 0);
 });
 
@@ -223,7 +370,7 @@ export async function refresh(quiet = false): Promise<void> {
   }
   try {
     const seen = localEdits;
-    const open = await api<{ tasks: Task[]; done_today?: number }>("GET", "tasks");
+    const open = await api<{ tasks: Task[]; done_today?: number; bought?: Task[]; suggest?: Record<string, string[]> }>("GET", "tasks");
     if (localEdits !== seen || editsInFlight > 0) {
       // Read before a change made here landed: take the next one instead. While
       // one is still on its way (the AI reading a phrase takes seconds), don't
@@ -232,8 +379,14 @@ export async function refresh(quiet = false): Promise<void> {
       if (editsInFlight === 0) refreshSoon();
       return;
     }
-    setOpen(open.tasks);
+    // The server's lists with what's still waiting in the outbox on top.
+    const shelf = applyAll({ open: open.tasks, bought: open.bought ?? [] }, outbox.value, ctx());
+    setOpen(shelf.open);
+    setBought(shelf.bought);
+    suggest.value = open.suggest ?? {};
+    keep(SUGGEST_KEY, suggest.value);
     doneToday.value = open.done_today ?? 0;
+    if (outbox.value.length > 0) void flush();
     if (tab.value === "done") {
       const { tasks, more } = await api<{ tasks: Task[]; more: boolean }>("GET", "tasks?status=done");
       // Pages loaded with "Показать ещё" stay through a background refresh.
@@ -355,20 +508,6 @@ export async function shareList(list: List, userId: number, on: boolean): Promis
   }
 }
 
-/** Items for a «перечень», as typed: no AI, no times. True if they're saved. */
-export async function addItems(list: List, texts: string[]): Promise<boolean> {
-  try {
-    const { tasks } = await change<{ tasks: Task[] }>("POST", `lists/${list.id}/items`, { texts });
-    setOpen([...openTasks.value, ...tasks]);
-    haptic("success");
-    showToast(`Добавлено: ${tasks.length}`);
-    return true;
-  } catch (error) {
-    failed(error);
-    return false;
-  }
-}
-
 function setLists(lists: List[]): void {
   if (me.value) me.value = { ...me.value, lists };
   localStorage.setItem(ME_KEY, JSON.stringify(me.value));
@@ -430,6 +569,18 @@ export async function saveTask(task: Task, changes: Changes): Promise<boolean> {
 }
 
 export async function closeTask(task: Task, how: "done" | "delete"): Promise<void> {
+  if (isItem(task)) {
+    // An item of a «перечень»: works offline too.
+    enqueue({ kind: how, id: task.id });
+    haptic("success");
+    const counted = how === "done" && task.assignee_id === me.value?.id;
+    if (counted) doneToday.value += 1;
+    showToast(how === "done" ? "Готово" : "Удалено", () => {
+      unbuy(task);
+      if (counted) doneToday.value = Math.max(0, doneToday.value - 1);
+    });
+    return;
+  }
   // Gone from the list at once; back if the server says no.
   setOpen(openTasks.value.filter((t) => t.id !== task.id));
   try {
@@ -503,7 +654,11 @@ export async function logout(): Promise<void> {
   } finally {
     localStorage.removeItem(SNAPSHOT_KEY);
     localStorage.removeItem(ME_KEY);
+    for (const key of [BOUGHT_KEY, SUGGEST_KEY, OUTBOX_KEY]) localStorage.removeItem(key);
     openTasks.value = [];
+    bought.value = [];
+    suggest.value = {};
+    outbox.value = [];
     doneToday.value = 0;
     prefs.value = null;
     me.value = null;

@@ -1,7 +1,8 @@
 import type { Task } from "../api";
 import { clock, dayTitle, doneDayTitle, showDue } from "../format";
 import { Icon } from "../icons";
-import { doneMore, doneTasks, doneToday, loadMoreDone, found, groups, listFilter, managingLists, me, myDay, now, openTasks, quickList, reopenTask, week } from "../state";
+import { useEffect } from "preact/hooks";
+import { bought, byAdded, clearBought, doneMore, doneTasks, doneToday, loadMoreDone, found, groups, listFilter, managingLists, me, myDay, now, openTasks, quickList, reopenTask, unbuy, week } from "../state";
 import { Empty, isShared, personName } from "./ui";
 import { TaskRow, DoneRow } from "./TaskRow";
 
@@ -114,24 +115,80 @@ export function OpenList() {
   );
 }
 
-/** One «перечень»: its items in the order they were added, the composer below adds more. */
+/** One «перечень»: its items in the order they were added, the composer below adds more,
+ * and what's been ticked off stays below, crossed out, a tap away from coming back. */
 function QuickList() {
   const list = quickList.value!;
-  const items = openTasks.value.filter((t) => t.list_id === list.id).sort((a, b) => a.id - b.id);
-  if (items.length === 0) {
-    return (
-      <Empty icon="cart" title={`В «${list.name}» пусто`}>
-        Напиши внизу через запятую: <i>молоко, хлеб, сыр</i>
-      </Empty>
-    );
-  }
+  useWakeLock();
+  const items = openTasks.value.filter((t) => t.list_id === list.id).sort(byAdded);
+  const got = bought.value.filter((t) => t.list_id === list.id);
   return (
-    <ul class="tasks">
-      {items.map((task) => (
-        <TaskRow key={task.id} task={task} />
-      ))}
-    </ul>
+    <>
+      {items.length === 0 ? (
+        <Empty icon="cart" title={got.length > 0 ? "Всё куплено" : `В «${list.name}» пусто`}>
+          {got.length === 0 && (
+            <>
+              Напиши внизу через запятую: <i>молоко, хлеб, сыр</i>
+            </>
+          )}
+        </Empty>
+      ) : (
+        <ul class="tasks">
+          {items.map((task) => (
+            <TaskRow key={task.id} task={task} />
+          ))}
+        </ul>
+      )}
+      {got.length > 0 && (
+        <section class="block bought">
+          <h2 class="block-title">
+            Купленное
+            <span class="block-count">{got.length}</span>
+            <button class="link block-action" onClick={() => clearBought(list)}>
+              Убрать
+            </button>
+          </h2>
+          <ul class="tasks">
+            {got.map((task) => (
+              <DoneRow
+                key={task.id}
+                task={task}
+                when={null}
+                who={task.done_by && task.done_by !== me.value?.id ? personName(task.done_by) : undefined}
+                onTick={() => unbuy(task)}
+              />
+            ))}
+          </ul>
+        </section>
+      )}
+    </>
   );
+}
+
+/** While a «перечень» is open the screen doesn't go dark: no unlocking the phone at every shelf. */
+function useWakeLock() {
+  useEffect(() => {
+    if (!("wakeLock" in navigator)) return;
+    let lock: WakeLockSentinel | null = null;
+    let gone = false;
+    const take = async () => {
+      if (document.visibilityState !== "visible" || (lock && !lock.released)) return;
+      try {
+        lock = await navigator.wakeLock.request("screen");
+        if (gone) void lock.release();
+      } catch {
+        // Low battery, or not allowed here: the screen goes dark as usual.
+      }
+    };
+    // The system lets go when the page is hidden: taken again on the way back.
+    document.addEventListener("visibilitychange", take);
+    void take();
+    return () => {
+      gone = true;
+      document.removeEventListener("visibilitychange", take);
+      void lock?.release();
+    };
+  }, []);
 }
 
 export function DoneList() {
